@@ -432,6 +432,7 @@ export default function App() {
     server_url: 'http://localhost:8080',
     ssl_ca_bundle: '',
     ssl_ca_bundle_name: '',
+    ssl_client_cert_alias: '',
     websocket_url: '',
     username: '',
     hashed_password: '',
@@ -553,10 +554,21 @@ export default function App() {
         );
         setClipboardLimitError('');
         setDownloadDirectory((await getDownloadDirectory()) || '');
-        await NativeModules.ServerTlsModule.configure(
-          data_s.server_url,
-          data_s.ssl_ca_bundle,
-        );
+        try {
+          await NativeModules.ServerTlsModule.configure(
+            data_s.server_url,
+            data_s.ssl_ca_bundle,
+            data_s.ssl_client_cert_alias,
+          );
+        } catch (error) {
+          // A removed client certificate must not block the settings screen.
+          await NativeModules.ServerTlsModule.configure(
+            data_s.server_url,
+            data_s.ssl_ca_bundle,
+            '',
+          );
+          setLoginStatusMessage('❌ ' + error);
+        }
 
         // get foreground service status from work manager
         let foregroundServiceStoppedRunning = await getDataFromAsyncStorage(
@@ -1075,6 +1087,21 @@ export default function App() {
     }
   };
 
+  const chooseClientCertificate = async () => {
+    try {
+      const alias = await NativeModules.ServerTlsModule.chooseClientCertificate(
+        data.server_url,
+        data.ssl_client_cert_alias,
+      );
+      if (alias) {
+        setData(previous => ({ ...previous, ssl_client_cert_alias: alias }));
+        setLoginStatusMessage('Client certificate selected. Log in to save and use it.');
+      }
+    } catch (error) {
+      setLoginStatusMessage('❌ ' + error);
+    }
+  };
+
   // Function to handle login button press
   const handleLogin = async (pass = null, data_s_c = null) => {
     if (loginInProgressRef.current) {
@@ -1123,6 +1150,7 @@ export default function App() {
       await NativeModules.ServerTlsModule.configure(
         data_s.server_url,
         data_s.ssl_ca_bundle,
+        data_s.ssl_client_cert_alias,
       );
 
       let iteration = 0;
@@ -1551,6 +1579,49 @@ export default function App() {
                           ...previous,
                           ssl_ca_bundle: '',
                           ssl_ca_bundle_name: '',
+                        }))
+                      }
+                    >
+                      <Text style={styles.caButtonText}>Remove</Text>
+                    </TouchableOpacity>
+                  )}
+                </View>
+                <View style={styles.row}>
+                  <View style={styles.caDetails}>
+                    <InfoLabel
+                      style={styles.caLabel}
+                      label="Client certificate:"
+                      info={"Use this if your server or its proxy requires mutual TLS (for example Cloudflare mTLS).\n\nFirst install the certificate and its private key (usually a .p12 or .pfx file) in Android Settings → Security → Encryption & credentials → Install a certificate → VPN & app user certificate. Then tap Choose and select it.\n\nThe certificate is sent only to your configured server hostname. Leave empty to connect without one.\n\nNote: log in to save changes. Use Remove and log in to stop sending it."}
+                    />
+                    <Text
+                      style={styles.caFileName}
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                    >
+                      {data.ssl_client_cert_alias || 'None'}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    style={styles.caButton}
+                    onPress={chooseClientCertificate}
+                    disabled={isLoggingIn}
+                    accessibilityRole="button"
+                    accessibilityLabel="Choose client certificate"
+                  >
+                    <Text style={styles.caButtonText}>
+                      {data.ssl_client_cert_alias ? 'Change' : 'Choose'}
+                    </Text>
+                  </TouchableOpacity>
+                  {data.ssl_client_cert_alias !== '' && (
+                    <TouchableOpacity
+                      style={[styles.caButton, styles.caRemoveButton]}
+                      accessibilityRole="button"
+                      accessibilityLabel="Remove client certificate"
+                      disabled={isLoggingIn}
+                      onPress={() =>
+                        setData(previous => ({
+                          ...previous,
+                          ssl_client_cert_alias: '',
                         }))
                       }
                     >

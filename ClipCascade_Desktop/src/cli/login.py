@@ -1,9 +1,11 @@
 import getpass
 import os
 import re
+import ssl
 
 from core.config import Config
 from cli.info import CustomDialog
+from utils.ssl_helper import check_client_certificate
 from core.constants import *
 
 
@@ -254,6 +256,33 @@ class LoginForm:
                 ).mainloop()
                 continue
             self.config.data["ssl_ca_bundle"] = ssl_ca_bundle
+            break
+
+        while True:
+            ssl_client_cert = (
+                input(
+                    f"Client certificate path (PEM, for mutual TLS) [{self.config.data.get('ssl_client_cert') or ''}]: "
+                )
+                or (self.config.data.get("ssl_client_cert") or "")
+            ).strip()
+            ssl_client_key = ""
+            if ssl_client_cert:
+                ssl_client_key = (
+                    input(
+                        f"Client certificate key path (blank if in the certificate file) [{self.config.data.get('ssl_client_key') or ''}]: "
+                    )
+                    or (self.config.data.get("ssl_client_key") or "")
+                ).strip()
+                try:
+                    check_client_certificate(ssl_client_cert, ssl_client_key)
+                except (OSError, ssl.SSLError) as error:
+                    CustomDialog(
+                        f"Invalid Input\nCannot load the client certificate and key: {error}",
+                        msg_type="error",
+                    ).mainloop()
+                    continue
+            self.config.data["ssl_client_cert"] = ssl_client_cert
+            self.config.data["ssl_client_key"] = ssl_client_key
             break
 
         CustomDialog("Logging in...").mainloop()

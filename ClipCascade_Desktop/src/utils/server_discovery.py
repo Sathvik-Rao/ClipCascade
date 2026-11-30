@@ -13,7 +13,7 @@ def discover_server(config, request_manager):
             url=data["server_url"].rstrip("/") + path,
             headers={"Cookie": request_manager.format_cookie(data["cookie"]),
                      "Cache-Control": "no-cache"},
-            verify=request_manager._verify(), timeout=10,
+            verify=request_manager._verify(), cert=request_manager._cert(), timeout=10,
         )
         try:
             result = response.json()
