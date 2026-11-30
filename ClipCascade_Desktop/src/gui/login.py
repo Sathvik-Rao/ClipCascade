@@ -6,9 +6,11 @@ from tkinter import ttk, font, filedialog, messagebox
 import gc
 import time
 import os
+import ssl
 
 from utils.window_manager import center_window
 from utils.notification_manager import NotificationManager
+from utils.ssl_helper import check_client_certificate
 from utils.secret_storage import STORAGE_HELP
 from core.config import Config
 from core.clipboard_limit import (
@@ -534,36 +536,15 @@ class LoginForm(GuiWindow):
         )
 
         # SSL CA bundle (private / corporate PKI)
-        ssl_ca_label = ttk.Label(self.security_settings_frame, text="Custom CA certificate bundle:")
-        ssl_ca_label.grid(row=4, column=0, padx=(0, 10), pady=5, sticky=tk.W)
-        ca_path_frame = ttk.Frame(self.security_settings_frame)
-        ca_path_frame.grid(row=4, column=1, padx=10, pady=5, sticky=tk.EW)
-        ca_path_frame.columnconfigure(0, weight=1)
-        self.ssl_ca_bundle_entry = ttk.Entry(
-            ca_path_frame, width=30, font=("Helvetica", 13)
-        )
-        self.ssl_ca_bundle_entry.insert(
-            0, self.config.data.get("ssl_ca_bundle") or ""
-        )
-        self.ssl_ca_bundle_entry.grid(row=0, column=0, sticky=tk.EW)
-        self.ca_bundle_browse_button = ttk.Button(
-            ca_path_frame,
-            text="Browse…",
-            width=0,
-            style="Path.TButton",
-            command=lambda: self._browse_path(self.ssl_ca_bundle_entry),
-        )
-        self.ca_bundle_browse_button.grid(row=0, column=1, padx=(4, 0))
-        self.ca_bundle_clear_button = ttk.Button(
-            ca_path_frame,
-            image=self.clear_path_icon,
-            width=0,
-            style="Path.TButton",
-            command=lambda: self._clear_path(self.ssl_ca_bundle_entry),
-        )
-        self.ca_bundle_clear_button.grid(row=0, column=2, padx=(4, 0))
-        self._add_tooltip(
-            [ssl_ca_label, self.ssl_ca_bundle_entry, self.ca_bundle_browse_button],
+        (
+            self.ssl_ca_bundle_entry,
+            self.ca_bundle_browse_button,
+            self.ca_bundle_clear_button,
+        ) = self._certificate_path_row(
+            4,
+            "Custom CA certificate bundle:",
+            "ssl_ca_bundle",
+            "Select custom CA certificate bundle",
             "Path to a PEM-encoded certificate bundle for a private or internal certificate authority. Used to verify HTTPS/WSS connections.\n"
             "\n"
             "Type a path or use Browse… to select a file.\n"
@@ -573,15 +554,49 @@ class LoginForm(GuiWindow):
             "- macOS/Linux: /etc/ssl/corp-root.pem\n"
             "\n"
             "Use the trash button or leave blank, then log in, to use default certificate trust.",
+            "Clear the custom CA certificate bundle.\nLog in to use default certificate trust.",
+        )
+
+        # SSL client certificate (servers that require mutual TLS)
+        (
+            self.ssl_client_cert_entry,
+            self.client_cert_browse_button,
+            self.client_cert_clear_button,
+        ) = self._certificate_path_row(
+            5,
+            "Client certificate:",
+            "ssl_client_cert",
+            "Select client certificate",
+            "Path to a PEM-encoded client certificate, for servers or proxies that require mutual TLS "
+            "(for example Cloudflare mTLS). Sent only to the configured server.\n"
+            "\n"
+            "The file may also contain the unencrypted private key; otherwise set the key below.\n"
+            "\n"
+            "Examples:\n"
+            "- Windows: C:\\certs\\clipcascade.pem\n"
+            "- macOS/Linux: /home/yourname/certs/clipcascade.pem\n"
+            "\n"
+            "Use the trash button or leave blank, then log in, to connect without a client certificate.",
+            "Clear the client certificate.\nLog in to connect without one.",
+        )
+        (
+            self.ssl_client_key_entry,
+            self.client_key_browse_button,
+            self.client_key_clear_button,
+        ) = self._certificate_path_row(
+            6,
+            "Client certificate key:",
+            "ssl_client_key",
+            "Select client certificate key",
+            "Path to the unencrypted PEM private key for the client certificate.\n"
+            "\n"
+            "Leave blank if the client certificate file already contains the key.",
+            "Clear the client certificate key.",
         )
 
         self._add_tooltip(
             [self.download_folder_clear_button],
             "Clear the default download folder.\nChoose a folder for each download instead.",
-        )
-        self._add_tooltip(
-            [self.ca_bundle_clear_button],
-            "Clear the custom CA certificate bundle.\nLog in to use default certificate trust.",
         )
 
         update_label = ttk.Label(self.notification_settings_frame, text="Notify when an update is available:")
@@ -700,6 +715,12 @@ class LoginForm(GuiWindow):
             self.ssl_ca_bundle_entry,
             self.ca_bundle_browse_button,
             self.ca_bundle_clear_button,
+            self.ssl_client_cert_entry,
+            self.client_cert_browse_button,
+            self.client_cert_clear_button,
+            self.ssl_client_key_entry,
+            self.client_key_browse_button,
+            self.client_key_clear_button,
         )
         for w in extra_entries:
             w.configure(takefocus=bool(self.show_extra) and (
@@ -707,12 +728,42 @@ class LoginForm(GuiWindow):
                 or self.clipboard_limit_unit_var.get() != NO_LOCAL_LIMIT
             ))
 
+    def _certificate_path_row(self, row, label_text, field, browse_title, tooltip, clear_tooltip):
+        """A PEM file path with Browse… and clear buttons in the Security group."""
+        label = ttk.Label(self.security_settings_frame, text=label_text)
+        label.grid(row=row, column=0, padx=(0, 10), pady=5, sticky=tk.W)
+        path_frame = ttk.Frame(self.security_settings_frame)
+        path_frame.grid(row=row, column=1, padx=10, pady=5, sticky=tk.EW)
+        path_frame.columnconfigure(0, weight=1)
+        entry = ttk.Entry(path_frame, width=30, font=("Helvetica", 13))
+        entry.insert(0, self.config.data.get(field) or "")
+        entry.grid(row=0, column=0, sticky=tk.EW)
+        browse_button = ttk.Button(
+            path_frame,
+            text="Browse…",
+            width=0,
+            style="Path.TButton",
+            command=lambda: self._browse_path(entry, title=browse_title),
+        )
+        browse_button.grid(row=0, column=1, padx=(4, 0))
+        clear_button = ttk.Button(
+            path_frame,
+            image=self.clear_path_icon,
+            width=0,
+            style="Path.TButton",
+            command=lambda: self._clear_path(entry),
+        )
+        clear_button.grid(row=0, column=2, padx=(4, 0))
+        self._add_tooltip([label, entry, browse_button], tooltip)
+        self._add_tooltip([clear_button], clear_tooltip)
+        return entry, browse_button, clear_button
+
     def _clear_path(self, entry):
         # Entry deletion also updates its StringVar and saved device preference.
         entry.delete(0, tk.END)
         entry.focus_set()
 
-    def _browse_path(self, entry, directory=False):
+    def _browse_path(self, entry, directory=False, title="Select custom CA certificate bundle"):
         current_path = os.path.expanduser(entry.get().strip())
         initial_dir = current_path if directory else os.path.dirname(current_path)
         if not os.path.isdir(initial_dir):
@@ -725,7 +776,7 @@ class LoginForm(GuiWindow):
                 )
             else:
                 selected = filedialog.askopenfilename(
-                    title="Select custom CA certificate bundle",
+                    title=title,
                     filetypes=(
                         ("PEM certificates", "*.pem"),
                         ("CRT certificates", "*.crt"),
@@ -789,6 +840,12 @@ class LoginForm(GuiWindow):
             self.ssl_ca_bundle_entry,
             self.ca_bundle_browse_button,
             self.ca_bundle_clear_button,
+            self.ssl_client_cert_entry,
+            self.client_cert_browse_button,
+            self.client_cert_clear_button,
+            self.ssl_client_key_entry,
+            self.client_key_browse_button,
+            self.client_key_clear_button,
         )
         if self.show_extra:
             focused = self.focus_get()
@@ -983,6 +1040,26 @@ class LoginForm(GuiWindow):
                 ).mainloop()
                 return
         self.config.data["ssl_ca_bundle"] = ssl_ca_bundle
+
+        ssl_client_cert = self.ssl_client_cert_entry.get().strip()
+        ssl_client_key = self.ssl_client_key_entry.get().strip()
+        if ssl_client_key and not ssl_client_cert:
+            CustomDialog(
+                "Invalid Input\nA client certificate key needs a client certificate.",
+                msg_type="error",
+            ).mainloop()
+            return
+        if ssl_client_cert:
+            try:
+                check_client_certificate(ssl_client_cert, ssl_client_key)
+            except (OSError, ssl.SSLError) as error:
+                CustomDialog(
+                    f"Invalid Input\nCannot load the client certificate and key: {error}",
+                    msg_type="error",
+                ).mainloop()
+                return
+        self.config.data["ssl_client_cert"] = ssl_client_cert
+        self.config.data["ssl_client_key"] = ssl_client_key
 
         # call login callback
         if self.on_login_callback:

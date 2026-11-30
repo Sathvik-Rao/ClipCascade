@@ -125,6 +125,7 @@ module.exports = async (inputData = null) => {
         await NativeModules.ServerTlsModule.configure(
           await getDataFromAsyncStorage('server_url'),
           (await getDataFromAsyncStorage('ssl_ca_bundle')) || '',
+          (await getDataFromAsyncStorage('ssl_client_cert_alias')) || '',
         );
         if (!run.isCurrent()) return false;
         if (!clipboardStarted) {

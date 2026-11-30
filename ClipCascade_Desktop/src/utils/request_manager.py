@@ -4,7 +4,7 @@ import requests
 from core.constants import *
 from core.config import Config
 from bs4 import BeautifulSoup
-from utils.ssl_helper import requests_verify_arg
+from utils.ssl_helper import requests_cert_arg, requests_verify_arg
 
 
 class RequestManager:
@@ -13,6 +13,9 @@ class RequestManager:
 
     def _verify(self):
         return requests_verify_arg(self.config)
+
+    def _cert(self):
+        return requests_cert_arg(self.config)
 
     @staticmethod
     def format_cookie(cookie: dict) -> str:
@@ -29,6 +32,7 @@ class RequestManager:
             response = session.get(
                 self.config.data["server_url"] + LOGIN_URL,
                 verify=self._verify(),
+                cert=self._cert(),
             )
 
             if response.status_code != 200:
@@ -57,6 +61,7 @@ class RequestManager:
                 self.config.data["server_url"] + LOGIN_URL,
                 data=form_data,
                 verify=self._verify(),
+                cert=self._cert(),
             )
             if (
                 response.status_code == 200
@@ -81,7 +86,7 @@ class RequestManager:
         try:
             response = requests.get(self.config.data["server_url"].rstrip("/") + "/clipbinary/recipients",
                                     headers={"Cookie": self.format_cookie(self.config.data["cookie"])},
-                                    verify=self._verify(), timeout=3)
+                                    verify=self._verify(), cert=self._cert(), timeout=3)
             if response.status_code != 200:
                 return None
             plan = response.json()
@@ -105,6 +110,7 @@ class RequestManager:
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
                 verify=self._verify(),
+                cert=self._cert(),
             )
             if response.status_code == 200:
                 # maxsize request successful
@@ -125,6 +131,7 @@ class RequestManager:
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
                 verify=self._verify(),
+                cert=self._cert(),
             )
             if response.status_code == 200:
                 # server mode request successful
@@ -143,6 +150,7 @@ class RequestManager:
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
                 verify=self._verify(),
+                cert=self._cert(),
             )
             if response.status_code == 200:
                 # stun url request successful
@@ -175,6 +183,7 @@ class RequestManager:
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
                 verify=self._verify(),
+                cert=self._cert(),
             )
             if response.status_code == 204:
                 logging.info(f"Logout successful: {response.status_code}")
@@ -189,6 +198,7 @@ class RequestManager:
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
                 verify=self._verify(),
+                cert=self._cert(),
             )
 
             if response.status_code == 200:
@@ -199,12 +209,12 @@ class RequestManager:
             return ""
 
     @staticmethod
-    def get(url: str, headers: dict = None, verify=True, timeout=None) -> requests.Response:
+    def get(url: str, headers: dict = None, verify=True, timeout=None, cert=None) -> requests.Response:
         """
         A generic GET mapper for handling GET requests.
         """
         try:
-            response = requests.get(url, headers=headers, verify=verify, timeout=timeout)
+            response = requests.get(url, headers=headers, verify=verify, cert=cert, timeout=timeout)
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:
@@ -213,13 +223,13 @@ class RequestManager:
 
     @staticmethod
     def post(
-        url: str, data: dict, headers: dict = None, verify=True
+        url: str, data: dict, headers: dict = None, verify=True, cert=None
     ) -> requests.Response:
         """
         A generic POST mapper for handling POST requests.
         """
         try:
-            response = requests.post(url, data=data, headers=headers, verify=verify)
+            response = requests.post(url, data=data, headers=headers, verify=verify, cert=cert)
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:

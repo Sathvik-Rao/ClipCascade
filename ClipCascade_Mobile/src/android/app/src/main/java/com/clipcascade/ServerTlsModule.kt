@@ -1,11 +1,13 @@
 package com.clipcascade
 
 import android.net.Uri
+import android.security.KeyChain
 import android.util.Base64
 import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 class ServerTlsModule(context: ReactApplicationContext) : ReactContextBaseJavaModule(context) {
     override fun getName() = "ServerTlsModule"
@@ -37,10 +39,25 @@ class ServerTlsModule(context: ReactApplicationContext) : ReactContextBaseJavaMo
         }
     }
 
+    /** Opens the system picker for a certificate installed in Android's KeyChain. */
     @ReactMethod
-    fun configure(serverUrl: String, pem: String, promise: Promise) {
+    fun chooseClientCertificate(serverUrl: String, currentAlias: String, promise: Promise) {
+        val activity = currentActivity
+        if (activity == null) {
+            promise.reject("CLIENT_CERT_ERROR", "Open ClipCascade to choose a client certificate.")
+            return
+        }
+        val url = serverUrl.toHttpUrlOrNull()
+        // Resolves null when cancelled or when no certificate is installed.
+        KeyChain.choosePrivateKeyAlias(activity, { alias -> promise.resolve(alias) }, null, null,
+            url?.host, url?.port ?: -1, currentAlias.ifBlank { null })
+    }
+
+    @ReactMethod
+    fun configure(serverUrl: String, pem: String, clientAlias: String, promise: Promise) {
         try {
-            ServerTls.configure(serverUrl, pem)
+            // React methods run on the native modules thread, where KeyChain may block.
+            ServerTls.configure(reactApplicationContext, serverUrl, pem, clientAlias)
             promise.resolve(null)
         } catch (e: Exception) {
             promise.reject("CA_CONFIG_ERROR", "Cannot configure server TLS: ${e.message}", e)

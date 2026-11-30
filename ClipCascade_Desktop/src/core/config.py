@@ -49,6 +49,8 @@ class Config:
             "server_mode": "P2S",
             "stun_url": "",
             "ssl_ca_bundle": "",
+            "ssl_client_cert": "",
+            "ssl_client_key": "",
         }
         self._saved_data = self.data.copy()
         self._secret_ref = None
