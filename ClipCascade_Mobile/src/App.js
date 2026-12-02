@@ -664,20 +664,19 @@ export default function App() {
       } else {
         setWsPageMessage('❌ Logout failed: ' + response.status);
       }
-
-      await setDataInAsyncStorage('csrf_token', '');
-      setEnableWSPage(false);
-      setEnableLoginPage(true);
-      setLoginStatusMessage('');
-
-      // clear cookies if any
-      NativeBridgeModule.clearCookies();
     } catch (error) {
       if (error.name === 'AbortError') {
         setWsPageMessage('❌ Error: Request timed out');
       } else {
         setWsPageMessage('❌ Error: ' + error);
       }
+    } finally {
+      // Local logout must allow changing servers even when the old one is down.
+      await setDataInAsyncStorage('csrf_token', '');
+      NativeBridgeModule.clearCookies();
+      setEnableWSPage(false);
+      setEnableLoginPage(true);
+      setLoginStatusMessage('');
     }
   };
 

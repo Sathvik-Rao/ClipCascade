@@ -43,6 +43,8 @@ def verify_release_manifest(output: str) -> None:
 
 def aapt_path() -> Path:
     sdk = Path(os.environ.get("ANDROID_HOME", "/opt/android-sdk"))
+    if not (sdk / "build-tools").is_dir():
+        sdk = Path("/opt/android-sdk")
     matches = sorted((sdk / "build-tools").glob("*/aapt"), reverse=True)
     if not matches:
         raise RuntimeError("Android aapt not found")
@@ -76,7 +78,9 @@ def build() -> None:
             print("Cleared stale React Native generated autolinking paths")
     env = dict(os.environ, GRADLE_USER_HOME=str(GRADLE_HOME),
                ANDROID_HOME="/opt/android-sdk", ANDROID_SDK_ROOT="/opt/android-sdk")
-    argv = ["./gradlew", "assembleRelease", "--offline", "--no-daemon", "--console=plain",
+    if not env.get("JAVA_HOME") and Path("/usr/lib/jvm/java-17-openjdk").is_dir():
+        env["JAVA_HOME"] = "/usr/lib/jvm/java-17-openjdk"
+    argv = ["./gradlew", "assembleRelease", "--no-daemon", "--console=plain",
             "-PMYAPP_UPLOAD_STORE_FILE=debug.keystore",
             "-PMYAPP_UPLOAD_STORE_PASSWORD=android",
             "-PMYAPP_UPLOAD_KEY_ALIAS=androiddebugkey",

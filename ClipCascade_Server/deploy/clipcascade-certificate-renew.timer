@@ -1,0 +1,10 @@
+[Unit]
+Description=Check local ClipCascade certificate renewal daily
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

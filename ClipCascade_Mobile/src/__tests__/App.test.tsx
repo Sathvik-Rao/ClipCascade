@@ -38,9 +38,10 @@ jest.mock('../StartForegroundService', () =>
 );
 
 import React from 'react';
-import { NativeModules, PermissionsAndroid } from 'react-native';
+import { NativeModules, PermissionsAndroid, Text, TextInput, TouchableOpacity } from 'react-native';
 import ReactTestRenderer from 'react-test-renderer';
 import App from '../App';
+import { getDataFromAsyncStorage } from '../AsyncStorageManagement';
 
 NativeModules.NativeBridgeModule = {
   clearCookies: jest.fn(),
@@ -56,6 +57,7 @@ NativeModules.NativeBridgeModule = {
     }),
   ),
   stopWorkManager: jest.fn(),
+  disarmServiceRecovery: jest.fn(),
 };
 
 jest.spyOn(PermissionsAndroid, 'request').mockResolvedValue('granted');
@@ -78,4 +80,41 @@ test('renders correctly', async () => {
     renderer.unmount();
     await new Promise(resolve => setTimeout(resolve, 350));
   });
+});
+
+test('logout opens server settings when the old server is unreachable', async () => {
+  (getDataFromAsyncStorage as jest.Mock).mockImplementation(async key => {
+    if (key === 'wsIsRunning') return 'true';
+    if (key === 'echo') return 'pong';
+    return null;
+  });
+  (global.fetch as jest.Mock).mockImplementation(async url => {
+    if (url.endsWith('/logout')) throw new TypeError('Network request failed');
+    return { ok: false, json: async () => ({}), text: async () => '' };
+  });
+  let renderer;
+  try {
+    await ReactTestRenderer.act(async () => {
+      renderer = ReactTestRenderer.create(<App />);
+    });
+    await ReactTestRenderer.act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 200));
+    });
+    const logout = renderer.root.findAllByType(TouchableOpacity).find(button =>
+      button.findAllByType(Text).some(text => text.props.children === 'Logout'),
+    );
+    expect(logout).toBeDefined();
+    await ReactTestRenderer.act(async () => {
+      await logout.props.onPress();
+    });
+    expect(renderer.root.findAllByType(TextInput).length).toBeGreaterThanOrEqual(3);
+    expect(NativeModules.NativeBridgeModule.clearCookies).toHaveBeenCalled();
+    expect(NativeModules.NativeBridgeModule.disarmServiceRecovery).toHaveBeenCalled();
+  } finally {
+    await ReactTestRenderer.act(async () => {
+      renderer?.unmount();
+      await new Promise(resolve => setTimeout(resolve, 350));
+    });
+    (getDataFromAsyncStorage as jest.Mock).mockResolvedValue(null);
+  }
 });

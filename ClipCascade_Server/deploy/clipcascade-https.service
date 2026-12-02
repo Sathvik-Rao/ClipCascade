@@ -1,0 +1,12 @@
+[Unit]
+Description=Home-network ClipCascade HTTPS endpoint
+After=network-online.target clipcascade-server.service
+Wants=network-online.target clipcascade-server.service
+
+[Service]
+ExecStart=%h/.local/share/clipcascade-server/caddy run --config %h/clip-cascade/ClipCascade_Server/deploy/Caddyfile
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

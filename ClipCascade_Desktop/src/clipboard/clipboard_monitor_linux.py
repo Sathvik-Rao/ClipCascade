@@ -1,4 +1,5 @@
 import logging
+import sys
 import re
 import subprocess
 import threading
@@ -101,14 +102,14 @@ def _monitor_x_wl_clipboard(
                 )
             else:
                 success, text = execute_command("wl-paste", "-n")
-            if success:
+            if success and (x_mode or not _wayland_clipboard_sensitive()):
                 text = text.decode("utf-8")
                 if len(text) > 0 and text != previous_clipboard:
                     previous_clipboard = text
                     if _callback_update:
                         _callback_update("text", text)
-            else:
-                error_msg = f"Failed to retrieve text content from clipboard. {text}"
+            elif not success:
+                error_msg = "Failed to retrieve text content from clipboard"
                 if error_msg != last_error:
                     if not any(
                         re.search(pattern, error_msg.lower())
@@ -200,7 +201,8 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
 
     try:
         _wl_watch_proc = subprocess.Popen(
-            ["wl-paste", "--watch", "echo"],
+            ["wl-paste", "--watch", sys.executable, "-c",
+             "import os; print(os.environ.get('CLIPBOARD_STATE', 'data'))"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
@@ -234,6 +236,9 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
             if not _run_poll.is_set():
                 break
 
+            if line.strip() == b"sensitive":
+                continue
+
             success, mime_output = execute_command("wl-paste", "-l")
             if not success:
                 error_msg = f"Failed to retrieve MIME types: {mime_output}"
@@ -250,16 +255,14 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
             # Text
             if type_ == "text":
                 success, text = execute_command("wl-paste", "-n")
-                if success:
+                if success and not _wayland_clipboard_sensitive():
                     text = text.decode("utf-8")
                     if len(text) > 0 and text != previous_clipboard:
                         previous_clipboard = text
                         if _callback_update:
                             _callback_update("text", text)
-                else:
-                    error_msg = (
-                        f"Failed to retrieve text content from clipboard. {text}"
-                    )
+                elif not success:
+                    error_msg = "Failed to retrieve text content from clipboard"
                     if error_msg != last_error:
                         if not any(
                             re.search(pattern, error_msg.lower())
@@ -334,7 +337,14 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
             _wl_watch_proc = None
 
 
+def _wayland_clipboard_sensitive():
+    success, types = execute_command("wl-paste", "-l")
+    return not success or b"x-kde-passwordmanagerhint" in types.lower()
+
+
 def convert_mime_to_generic_type(mime_list):
+    if any(m.lower() == "x-kde-passwordmanagerhint" for m in mime_list):
+        return "sensitive"
     if "text/uri-list" in mime_list:
         return "files"
 

@@ -1,0 +1,12 @@
+{
+    admin off
+    auto_https off
+}
+https://clipcascade.presley.nz:8443 {
+    bind 192.168.1.102
+    tls /home/brandon/.config/clipcascade/letsencrypt/live/clipcascade.presley.nz/fullchain.pem /home/brandon/.config/clipcascade/letsencrypt/live/clipcascade.presley.nz/privkey.pem
+    # Samsung reaches the LAN through its WireGuard tunnel, including at home.
+    @outside not remote_ip 192.168.1.0/24 127.0.0.1 10.66.66.3/32
+    respond @outside "Forbidden" 403
+    reverse_proxy 127.0.0.1:5033
+}

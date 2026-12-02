@@ -113,22 +113,48 @@ module.exports = async (inputData = null) => {
         // Spring sessions are in-memory, so a server restart invalidates the
         // WebSocket cookie. Re-authenticate from the persisted authentication
         // hash before reconnecting instead of retrying a stale JSESSIONID forever.
+        let sessionRefreshFailure = '';
         const refreshSessionCookie = async () => {
+          sessionRefreshFailure = '';
+          // Bound the entire exchange: a hung fetch must not permanently hold
+          // signalingReconnectInProgress and suppress every subsequent retry.
+          const controller = new AbortController();
+          const timer = setTimeout(() => controller.abort(), 15000);
+          const request = (path, options = {}) =>
+            fetch(server_url + path, {
+              ...options,
+              credentials: 'include',
+              signal: controller.signal,
+            });
+          const retainCookie = async () => {
+            websocketCookie = await NativeBridgeModule.getCookies(server_url);
+            if (!websocketCookie) {
+              sessionRefreshFailure = 'session cookie unavailable';
+              return false;
+            }
+            await setDataInAsyncStorage('session_cookie', websocketCookie);
+            return true;
+          };
           try {
             if (!server_url) {
+              sessionRefreshFailure = 'server address missing';
               return false;
+            }
+            // An authenticated /login may redirect without a CSRF field.
+            // Reuse a valid native session before attempting a new form login.
+            const existing = await request('/validate-session');
+            if (existing.ok && (await existing.text()) === 'OK') {
+              return await retainCookie();
             }
             const { username, password } =
               await getMultipleDataFromAsyncStorage(['username', 'password']);
             if (!username || !password) {
+              sessionRefreshFailure = 'saved credentials missing; sign in with Save Password enabled';
               return false;
             }
-
-            const loginPageResponse = await fetch(server_url + '/login', {
-              method: 'GET',
-              credentials: 'include',
-            });
+            const loginPageResponse = await request('/login');
             if (!loginPageResponse.ok) {
+              sessionRefreshFailure = 'login page HTTP ' + loginPageResponse.status;
               return false;
             }
             const htmlText = await loginPageResponse.text();
@@ -137,44 +163,31 @@ module.exports = async (inputData = null) => {
             );
             const csrfToken = csrfMatch?.[1] ?? '';
             if (!csrfToken) {
+              sessionRefreshFailure = 'login page missing CSRF token';
               return false;
             }
-
             const body =
-              'username=' +
-              encodeURIComponent(username) +
-              '&password=' +
-              encodeURIComponent(password) +
-              '&_csrf=' +
-              encodeURIComponent(csrfToken);
-            await fetch(server_url + '/login', {
+              'username=' + encodeURIComponent(username) +
+              '&password=' + encodeURIComponent(password) +
+              '&_csrf=' + encodeURIComponent(csrfToken);
+            const loginResponse = await request('/login', {
               method: 'POST',
-              credentials: 'include',
-              headers: {
-                'Content-Type': 'application/x-www-form-urlencoded',
-              },
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
               body,
             });
-
-            const validateResponse = await fetch(
-              server_url + '/validate-session',
-              { method: 'GET', credentials: 'include' },
-            );
-            if (
-              !validateResponse.ok ||
-              (await validateResponse.text()) !== 'OK'
-            ) {
+            await loginResponse.text();
+            const validation = await request('/validate-session');
+            if (!validation.ok || (await validation.text()) !== 'OK') {
+              sessionRefreshFailure = 'saved credentials rejected';
               return false;
             }
-
-            websocketCookie = await NativeBridgeModule.getCookies(server_url);
-            if (!websocketCookie) {
-              return false;
-            }
-            await setDataInAsyncStorage('session_cookie', websocketCookie);
-            return true;
+            return await retainCookie();
           } catch (e) {
+            sessionRefreshFailure = e.name === 'AbortError'
+              ? 'server request timed out' : 'server request failed';
             return false;
+          } finally {
+            clearTimeout(timer);
           }
         };
 
@@ -863,7 +876,7 @@ module.exports = async (inputData = null) => {
               if (!refreshed) {
                 await setDataInAsyncStorage(
                   'wsStatusMessage',
-                  '⚠️ Re-authentication failed; retrying',
+                  '⚠️ Re-authentication: ' + sessionRefreshFailure + '; retrying',
                 );
                 nextSignalingReconnectAt = Date.now() + RECONNECT_WS_TIMER;
                 return;

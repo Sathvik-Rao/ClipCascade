@@ -1,0 +1,17 @@
+[Unit]
+Description=Local ClipCascade signaling server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/.local/share/clipcascade-server
+Environment=CC_PORT=5033
+Environment=CC_P2P_ENABLED=true
+Environment=CC_SIGNUP_ENABLED=false
+ExecStart=/usr/sbin/java -Xms64m -Xmx256m -jar %h/.local/share/clipcascade-server/ClipCascade-Server-JRE_21.jar --server.address=127.0.0.1 --server.servlet.context-path=/clipcascade --server.forward-headers-strategy=framework
+Restart=on-failure
+RestartSec=10
+SuccessExitStatus=143
+
+[Install]
+WantedBy=default.target

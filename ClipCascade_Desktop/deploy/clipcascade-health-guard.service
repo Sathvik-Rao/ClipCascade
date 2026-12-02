@@ -1,0 +1,9 @@
+[Unit]
+Description=Verify local ClipCascade and Samsung clipboard transport
+After=network-online.target clipcascade-headless.service clipcascade-https.service adb-phone-keepalive.service
+Wants=clipcascade-headless.service clipcascade-https.service adb-phone-keepalive.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/sbin/python3 %h/clip-cascade/ClipCascade_Desktop/deploy/clipcascade_health_guard.py
+TimeoutStartSec=95

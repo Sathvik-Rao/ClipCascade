@@ -1,3 +1,5 @@
+> Current deployment (11 November 2026): ClipCascade runs only on Glass. Samsung uses `https://clipcascade.presley.nz:8443/clipcascade` on the home network. Nox services remain masked. See [local deployment](../../ClipCascade_Server/deploy/README.md). The sections below describe the previous deployment and its reliability fixes.
+
 # Android ClipCascade signaling recovery (10 October 2026)
 
 ## Repro and root causes

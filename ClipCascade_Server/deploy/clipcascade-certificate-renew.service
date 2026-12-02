@@ -1,0 +1,9 @@
+[Unit]
+Description=Renew the local ClipCascade HTTPS certificate
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/certbot renew --config-dir %h/.config/clipcascade/letsencrypt --work-dir %h/.local/state/clipcascade-acme --logs-dir %h/.local/state/clipcascade-acme/logs --deploy-hook "systemctl --user restart clipcascade-https.service"
+TimeoutStartSec=5min
