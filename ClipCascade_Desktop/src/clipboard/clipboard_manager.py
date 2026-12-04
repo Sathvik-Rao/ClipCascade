@@ -3,7 +3,7 @@ import io
 import json
 import logging
 import os
-import warnings
+import posixpath
 from contextlib import contextmanager
 import xxhash
 
@@ -21,8 +21,6 @@ from utils import binary_protocol as binary
 # releases accepted too (Pillow only warned below twice its old 25 MP limit).
 MAX_IMAGE_PIXELS = 50_000_000
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
-# Pillow only warns between the limit and twice the limit; refuse those too.
-warnings.simplefilter("error", Image.DecompressionBombWarning)
 # Pillow hands EPS to Ghostscript. Nothing here ever needs that, and a
 # received image must never start an external interpreter.
 EpsImagePlugin.gs_binary = False
@@ -33,7 +31,12 @@ IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "DIB", "TIFF", "WEBP")
 
 
 def open_image(stream) -> Image.Image:
-    """Decode clipboard image data, refusing other formats and oversized images."""
+    """
+    Decode clipboard image data, refusing other formats and oversized images.
+
+    Pillow only warns between MAX_IMAGE_PIXELS and twice that, so the pixel
+    count is checked here, before load() allocates anything.
+    """
     img = Image.open(stream, formats=IMAGE_FORMATS)
     width, height = img.size
     if width * height > MAX_IMAGE_PIXELS:
@@ -566,7 +569,9 @@ class ClipboardManager:
         suffixes remembers the next free number per name across one batch, so
         many colliding names cost linear rather than quadratic time.
         """
-        safe_name = os.path.basename(str(file_name).replace("\\", "/")).strip()
+        # posixpath, not os.path: on Windows a "c:" prefix would be taken as a
+        # drive and silently dropped instead of refused below.
+        safe_name = posixpath.basename(str(file_name).replace("\\", "/")).strip()
         check_portable_filename(safe_name)
 
         candidate = safe_name

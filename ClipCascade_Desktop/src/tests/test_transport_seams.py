@@ -1054,21 +1054,17 @@ class InboundImageTests(unittest.TestCase):
 
     def test_decompression_bomb_is_refused_before_it_is_decoded(self):
         image_module = clipboard_module.Image
-        self.assertTrue(any(
-            entry[0] == "error" and entry[2] is image_module.DecompressionBombWarning
-            for entry in warnings.filters
-        ))
         with io.BytesIO() as buffer:
             image_module.new("1", (8000, 7000)).save(buffer, format="PNG")
             data = buffer.getvalue()
         with patch.object(image_module.Image, "load") as load:
-            with self.assertRaises((ValueError, image_module.DecompressionBombWarning)):
-                clipboard_module.open_image(io.BytesIO(data))
-            # The pixel check holds even where the warning filter is overridden.
-            with warnings.catch_warnings():
-                warnings.simplefilter("ignore", image_module.DecompressionBombWarning)
-                with self.assertRaises(ValueError):
-                    clipboard_module.open_image(io.BytesIO(data))
+            # Whatever the process-wide warning filters say (test runners
+            # replace them), the pixel check refuses the image before load().
+            for action in ("ignore", "error"):
+                with warnings.catch_warnings():
+                    warnings.simplefilter(action, image_module.DecompressionBombWarning)
+                    with self.assertRaises((ValueError, image_module.DecompressionBombWarning)):
+                        clipboard_module.open_image(io.BytesIO(data))
         load.assert_not_called()
 
 
