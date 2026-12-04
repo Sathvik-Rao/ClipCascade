@@ -1084,7 +1084,7 @@ Defines the STOMP broker password for external message handling.
   <td>
     Maximum number of global WebSocket connections allowed.
     <br><br>
-    <strong>Supported Mode:</strong> P2P and P2S. In P2S mode a connection over the limit is refused at STOMP CONNECT, and each connection may hold one clipboard subscription.
+    <strong>Supported Mode:</strong> Only applies when <code>CC_P2P_ENABLED</code> is <code>true</code>.
     <br><br>
     <strong>Note:</strong><br>
     - This value represents the total number of active WebSocket connections allowed across all users.<br>
