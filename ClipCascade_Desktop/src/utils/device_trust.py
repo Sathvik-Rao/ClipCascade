@@ -16,6 +16,9 @@ from Crypto.Signature import eddsa
 
 TRUST_FILE_NAME = "trusted_peers.json"
 SIGNING_CURVE = "Ed25519"
+# Any device in the account's room can announce itself, so trust-on-first-use
+# entries are capped and the file cannot grow without bound.
+MAX_TRUSTED_PEERS = 64
 
 
 class DeviceIdentity:
@@ -131,8 +134,9 @@ def verify_signaling(
 class PeerTrustStore:
     """Persists trusted peer public keys (non-secret) next to the DATA file."""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, max_peers: int = MAX_TRUSTED_PEERS):
         self.path = path
+        self.max_peers = max_peers
         self._peers: dict[str, dict] = {}
         self.load()
 
@@ -141,11 +145,24 @@ class PeerTrustStore:
             try:
                 with open(self.path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                if isinstance(data, dict):
-                    self._peers = data.get("peers", {})
+                peers = data.get("peers", {}) if isinstance(data, dict) else {}
+                if not isinstance(peers, dict):
+                    peers = {}
+                self._peers = {
+                    device_id: peer for device_id, peer in peers.items()
+                    if isinstance(peer, dict) and isinstance(peer.get("public_pem"), str)
+                }
+                self._evict_over_limit()
             except Exception as e:
                 logging.warning(f"Failed to load trust store: {e}")
                 self._peers = {}
+
+    def _evict_over_limit(self) -> None:
+        """Forget the least recently trusted devices; entries are kept in trust order."""
+        while len(self._peers) > self.max_peers:
+            device_id = next(iter(self._peers))
+            logging.info("Forgetting least recently trusted P2P device %s", device_id)
+            del self._peers[device_id]
 
     def save(self):
         try:
@@ -166,11 +183,14 @@ class PeerTrustStore:
         return peer.get("public_pem") if peer else None
 
     def trust(self, device_id: str, public_pem: str, label: str = ""):
+        # Re-inserting moves the device to the end, so it is evicted last.
+        self._peers.pop(device_id, None)
         self._peers[device_id] = {
             "public_pem": public_pem,
             "label": label,
             "trusted_at": int(time.time()),
         }
+        self._evict_over_limit()
         self.save()
 
     def untrust(self, device_id: str):

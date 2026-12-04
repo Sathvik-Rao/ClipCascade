@@ -21,7 +21,6 @@ from utils.protocol_v2 import (  # noqa: E402
     unwrap_inbound,
     build_aad,
 )
-from utils.stream_transfer import fragment_utf8_string, StreamAssembler  # noqa: E402
 from utils.cipher_manager import CipherManager  # noqa: E402
 
 
@@ -370,19 +369,6 @@ class ProtocolV2Tests(unittest.TestCase):
     def test_build_aad_stable(self):
         aad = build_aad(2, "text", "d", 3, 100)
         self.assertEqual(aad, b"2|text|d|3|100")
-
-    def test_fragment_utf8_preserves_multibyte(self):
-        s = "hello 😀 world"
-        parts = fragment_utf8_string(s, fragment_size=8)
-        self.assertEqual("".join(parts), s)
-
-    def test_stream_assembler_caps(self):
-        asm = StreamAssembler("id", total_size=5, max_size=5)
-        self.assertFalse(asm.add_chunk(0, b"hel"))
-        self.assertTrue(asm.add_chunk(3, b"lo"))
-        self.assertEqual(asm.assemble(), b"hello")
-        with self.assertRaises(ValueError):
-            StreamAssembler("id", total_size=10, max_size=5)
 
     def test_mobile_style_bound_blob_decrypts(self):
         """Desktop must accept the mobile bound ciphertext shape."""

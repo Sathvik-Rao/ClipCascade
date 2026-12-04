@@ -7,6 +7,8 @@ import time
 
 CHECK_INTERVAL = 24 * 60 * 60
 RETRY_INTERVAL = 60 * 60
+# How soon a check runs after update notifications are switched back on.
+DISABLED_INTERVAL = 60
 
 
 def parse_version(value):
@@ -17,8 +19,10 @@ def parse_version(value):
 
 
 class UpdateChecker:
-    def __init__(self, fetch_status):
+    def __init__(self, fetch_status, enabled=lambda: True):
+        """enabled() is read before every check; while it is false nothing is fetched."""
         self.fetch_status = fetch_status
+        self.enabled = enabled
         self.status = None
         self._lock = threading.Lock()
         self._alerted = set()
@@ -55,6 +59,8 @@ class UpdateChecker:
 
     def _check_once(self):
         try:
+            if not self.enabled():
+                return DISABLED_INTERVAL
             status = self.fetch_status()
             if status is not None:
                 with self._lock:

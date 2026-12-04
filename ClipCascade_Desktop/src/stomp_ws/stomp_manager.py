@@ -18,7 +18,8 @@ from utils.protocol_v2 import (
 )
 from clipboard.clipboard_manager import ClipboardManager
 from utils.transfer_limits import (LIMIT_HEADER, SIZE_FIELD, receive_limit_header, valid_size,
-                                  metadata_size, allows_content, receive_limit, content_size)
+                                  metadata_size, allows_content, receive_limit, content_size,
+                                  frame_limit)
 from utils.notification_manager import NotificationManager
 from utils.request_manager import RequestManager
 from utils.ssl_helper import websocket_sslopt_for_config
@@ -85,6 +86,7 @@ class STOMPManager(ReconnectMixin, WSInterface):
                 },
                 on_close_callback=lambda: self._on_close(client),
                 sslopt=websocket_sslopt_for_config(self.config),
+                max_frame_bytes=lambda: frame_limit(self.clipboard_manager.incoming_size_limit()),
             )
             self.client = client
             client.connect(

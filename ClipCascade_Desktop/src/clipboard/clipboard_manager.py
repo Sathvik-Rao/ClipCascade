@@ -3,12 +3,13 @@ import io
 import json
 import logging
 import os
+import warnings
 from contextlib import contextmanager
 import xxhash
 
 
-from PIL import Image
-from clipboard.file_utils import encode_files, local_file_paths
+from PIL import EpsImagePlugin, Image
+from clipboard.file_utils import check_portable_filename, encode_files, local_file_paths
 from clipboard.update_worker import ClipboardUpdateWorker, ClipboardSuperseded
 from core.constants import *
 from core.config import Config
@@ -16,7 +17,30 @@ from utils.notification_manager import NotificationManager
 from utils.transfer_limits import content_size
 from utils import binary_protocol as binary
 
-Image.MAX_IMAGE_PIXELS = 25_000_000
+# 50 megapixels: room for a full-resolution phone camera photo, which earlier
+# releases accepted too (Pillow only warned below twice its old 25 MP limit).
+MAX_IMAGE_PIXELS = 50_000_000
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+# Pillow only warns between the limit and twice the limit; refuse those too.
+warnings.simplefilter("error", Image.DecompressionBombWarning)
+# Pillow hands EPS to Ghostscript. Nothing here ever needs that, and a
+# received image must never start an external interpreter.
+EpsImagePlugin.gs_binary = False
+EpsImagePlugin.gs_windows_binary = False
+# Formats a clipboard image arrives in. Anything else is refused before its
+# decoder runs.
+IMAGE_FORMATS = ("PNG", "JPEG", "GIF", "BMP", "DIB", "TIFF", "WEBP")
+
+
+def open_image(stream) -> Image.Image:
+    """Decode clipboard image data, refusing other formats and oversized images."""
+    img = Image.open(stream, formats=IMAGE_FORMATS)
+    width, height = img.size
+    if width * height > MAX_IMAGE_PIXELS:
+        img.close()
+        raise ValueError(f"Image is too large: {width}x{height} pixels")
+    img.load()
+    return img
 
 if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
     from cli.tray import TaskbarPanel
@@ -48,6 +72,7 @@ class ClipboardManager:
         self._update_worker = None
         self._remote_text = None
         self._can_send_content = None
+        self._outbound_limit = None
         self._attachment_loading = None
 
         if PLATFORM.startswith(LINUX) and XMODE:
@@ -142,8 +167,13 @@ class ClipboardManager:
             return True
         return False
 
-    def on_copy(self, copy_callback, on_change=None, can_send_content=None):
+    def on_copy(self, copy_callback, on_change=None, can_send_content=None, outbound_limit=None):
+        """
+        outbound_limit, when given, returns the largest original content size
+        in bytes the transport can deliver, so files above it are never read.
+        """
         self._can_send_content = can_send_content
+        self._outbound_limit = outbound_limit
         if self._update_worker is not None:
             self._update_worker.stop()
         worker = ClipboardUpdateWorker(
@@ -211,7 +241,7 @@ class ClipboardManager:
                             "Clipboard image content cannot be None or empty"
                         )
 
-                    content = Image.open(content[0])
+                    content = open_image(content[0])
                 with self._loading_attachment("Loading image…", check_current):
                     if isinstance(content, bytes):
                         raw = content
@@ -220,15 +250,18 @@ class ClipboardManager:
                             content.save(output, format=content.format or "PNG")
                             raw = output.getvalue()
                 check_current()
-                if self.is_content_size_within_limit(len(raw)):
+                if self.is_content_size_within_limit(len(raw)) and self.is_within_outbound_limit(len(raw)):
                     callback(raw, type_, content_size_bytes=len(raw))
 
             elif type_ == "files":
                 if PLATFORM.startswith(LINUX):
                     content = local_file_paths(content or [])
 
-                if self.is_clipboard_size_within_limit(content, type_):
-                    size = self.calculate_cumulative_file_size(content)
+                # Sizes come from the file system, so every limit is checked
+                # before a single file is read into memory.
+                size = self.calculate_cumulative_file_size(content)
+                file_count = sum(1 for path in content if os.path.isfile(path))
+                if self.is_content_size_within_limit(size) and self.is_within_outbound_limit(size, file_count):
                     if self._can_send_content and not self._can_send_content(size):
                         logging.info("No connected peer accepts this file's content size")
                         return
@@ -242,6 +275,21 @@ class ClipboardManager:
             pass
         except Exception as e:
             logging.error(f"Failed to prepare clipboard data: {e}")
+
+    def is_within_outbound_limit(self, size, file_count=0) -> bool:
+        if file_count > MAX_TRANSFER_FILES:
+            logging.warning(
+                f"Clipboard holds {file_count} files; at most {MAX_TRANSFER_FILES} can be sent."
+            )
+            return False
+        limit = self._outbound_limit() if self._outbound_limit is not None else None
+        if limit is not None and size > limit:
+            logging.warning(
+                "Clipboard content exceeds what the connection can send. "
+                f"Allowed: {limit} bytes, Found: {size} bytes."
+            )
+            return False
+        return True
 
     def cancel_preparation(self):
         if self._update_worker is not None:
@@ -258,18 +306,20 @@ class ClipboardManager:
                         self.notification_manager.notify_clipboard_received(txt, type_)
             elif type_ == "image":
                 raw = binary.original_content(content, type_)
-                img = Image.open(io.BytesIO(raw))
-                img.load()
                 if self.is_content_size_within_limit(len(raw)):
+                    img = open_image(io.BytesIO(raw))
                     if is_current() and self.paste(img, type_):
                         self.notification_manager.notify_clipboard_received(img, type_)
             elif type_ == "files":
                 # Names come from the sender. Reduce each to a bare file name
                 # before anything can use it as part of a path.
-                used_names = set()
+                used_names, suffixes = set(), {}
                 file_objects = {}
-                for name, value in binary.original_content(content, type_).items():
-                    safe_name = ClipboardManager.sanitize_received_filename(name, used_names)
+                files = binary.original_content(content, type_)
+                if len(files) > MAX_TRANSFER_FILES:
+                    raise ValueError(f"Incoming clipboard holds more than {MAX_TRANSFER_FILES} files")
+                for name, value in files.items():
+                    safe_name = ClipboardManager.sanitize_received_filename(name, used_names, suffixes)
                     file_objects[safe_name] = io.BytesIO(value)
                 if self.is_clipboard_size_within_limit(file_objects, type_):
                     if is_current() and self.paste(file_objects, type_):
@@ -291,13 +341,22 @@ class ClipboardManager:
             if not self.is_inbound_base64_size_within_limit(payload):
                 raise ValueError("Incoming image exceeds the local size limit")
         elif type_ == "files":
-            if not self.is_inbound_files_size_within_limit(payload):
+            try:
+                files = json.loads(payload)
+            except ValueError as error:
+                raise ValueError("Incoming files are not valid JSON") from error
+            if not isinstance(files, dict):
+                raise ValueError("Incoming files must be a JSON object")
+            if len(files) > MAX_TRANSFER_FILES:
+                raise ValueError(f"Incoming clipboard holds more than {MAX_TRANSFER_FILES} files")
+            if not self.is_inbound_files_size_within_limit(files):
                 raise ValueError("Incoming files exceed the local size limit")
         elif type_ != "text":
             raise ValueError(f"Unsupported clipboard type: {type_!r}")
         return binary.original_content(payload, type_)
 
-    def _incoming_size_limit(self) -> int:
+    def incoming_size_limit(self) -> int:
+        """Largest clipboard content accepted from the network, in bytes."""
         local_limit = self.config.data.get("max_clipboard_size_local_limit_bytes")
         server_limit = self.config.data.get("maxsize")
         if local_limit is not None and local_limit > 0:
@@ -307,14 +366,14 @@ class ClipboardManager:
         return MAX_SIZE
 
     def is_inbound_base64_size_within_limit(self, base64_string: str) -> bool:
-        return ClipboardManager.calculate_base64_decoded_length(base64_string) <= self._incoming_size_limit()
+        return ClipboardManager.calculate_base64_decoded_length(base64_string) <= self.incoming_size_limit()
 
-    def is_inbound_files_size_within_limit(self, base64_json: str) -> bool:
+    def is_inbound_files_size_within_limit(self, base64_files: dict) -> bool:
         try:
             total_size = 0
-            for encoded_content in json.loads(base64_json).values():
+            for encoded_content in base64_files.values():
                 total_size += ClipboardManager.calculate_base64_decoded_length(encoded_content)
-                if total_size > self._incoming_size_limit():
+                if total_size > self.incoming_size_limit():
                     return False
             return True
         except Exception:
@@ -500,19 +559,27 @@ class ClipboardManager:
         return max(0, (len(base64_str) * 3) // 4 - padding)
 
     @staticmethod
-    def sanitize_received_filename(file_name: str, used_names: set) -> str:
-        safe_name = os.path.basename(str(file_name).replace("\\", "/")).strip()
-        if not safe_name or safe_name in {".", ".."}:
-            raise ValueError("Invalid received filename")
-        if any(ord(char) < 32 for char in safe_name):
-            raise ValueError("Received filename contains control characters")
+    def sanitize_received_filename(file_name: str, used_names: set, suffixes: dict | None = None) -> str:
+        """
+        Reduce a received name to a safe, unique bare file name.
 
-        root, ext = os.path.splitext(safe_name)
+        suffixes remembers the next free number per name across one batch, so
+        many colliding names cost linear rather than quadratic time.
+        """
+        safe_name = os.path.basename(str(file_name).replace("\\", "/")).strip()
+        check_portable_filename(safe_name)
+
         candidate = safe_name
-        counter = 1
-        while candidate in used_names:
+        if candidate in used_names:
+            if suffixes is None:
+                suffixes = {}
+            root, ext = os.path.splitext(safe_name)
+            counter = suffixes.get(safe_name, 1)
             candidate = f"{root}_{counter}{ext}"
-            counter += 1
+            while candidate in used_names:
+                counter += 1
+                candidate = f"{root}_{counter}{ext}"
+            suffixes[safe_name] = counter + 1
         used_names.add(candidate)
         return candidate
 
@@ -530,10 +597,10 @@ class ClipboardManager:
         file_objects = {}
         try:
             base64_data = json.loads(base64_json)
-            used_names = set()
+            used_names, suffixes = set(), {}
             for file_name, encoded_content in base64_data.items():
                 safe_name = ClipboardManager.sanitize_received_filename(
-                    file_name, used_names
+                    file_name, used_names, suffixes
                 )
                 decoded_content = base64.b64decode(encoded_content)
                 file_objects[safe_name] = io.BytesIO(decoded_content)
@@ -620,8 +687,6 @@ class ClipboardManager:
         try:
             # Load the image from the decoded bytes
             with io.BytesIO(image_data) as image_stream:
-                image = Image.open(image_stream)
-                image.load()
-            return image
+                return open_image(image_stream)
         except IOError as e:
             raise IOError(f"Failed to process the image. {e}") from e

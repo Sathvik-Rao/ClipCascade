@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import time
 import websocket
 import asyncio
@@ -20,6 +21,7 @@ from clipboard.clipboard_manager import ClipboardManager
 from utils.notification_manager import NotificationManager
 from utils.request_manager import RequestManager
 from utils.ssl_helper import websocket_sslopt_for_config
+from utils.websocket_redirects import disable_handshake_redirects
 from utils.aioice_compat import install_stun_retry_guard
 from utils.protocol_v2 import (
     ReplayCache,
@@ -50,9 +52,31 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
 else:
     from gui.tray import TaskbarPanel
 
+disable_handshake_redirects()
+
+# Peer ids are server-assigned UUIDs and device ids are UUIDs; anything else in
+# signaling is malformed or hostile.
+_SIGNALING_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+
+
+def is_valid_signaling_id(value) -> bool:
+    return isinstance(value, str) and _SIGNALING_ID.fullmatch(value) is not None
+
+
+def _remember(mapping: OrderedDict, key, value, limit: int) -> None:
+    mapping[key] = value
+    mapping.move_to_end(key)
+    while len(mapping) > limit:
+        mapping.popitem(last=False)
+
+
 class P2PManager(ReconnectMixin, WSInterface):
     MAX_RECEIVING_FRAGMENTS = 4096
     MAX_FRAGMENT_ID_LENGTH = 64
+    # One account's devices share a room; signaling beyond this is refused.
+    MAX_ROOM_PEERS = 64
+    MAX_KNOWN_DEVICES = 64
+    MAX_PUBLIC_KEY_LENGTH = 1024
 
     def __init__(self, config: Config, is_login_phase=True):
         install_stun_retry_guard()
@@ -94,8 +118,8 @@ class P2PManager(ReconnectMixin, WSInterface):
         self._trust_store = PeerTrustStore(
             trust_store_path_for_data_file(self.config.file_name)
         )
-        self._peer_id_to_device: dict[str, str] = {}
-        self._pending_public_keys: dict[str, str] = {}  # device_id -> public_pem
+        self._peer_id_to_device: OrderedDict[str, str] = OrderedDict()
+        self._pending_public_keys: OrderedDict[str, str] = OrderedDict()  # device_id -> public_pem
 
         # p2p variables
         self.my_peer_id: str = None  # Own peer id assigned by the server
@@ -241,7 +265,9 @@ class P2PManager(ReconnectMixin, WSInterface):
             if not self.is_clipboard_monitoring_on:
                 # Start clipboard monitoring
                 self.is_clipboard_monitoring_on = True
-                self.clipboard_manager.on_copy(self.send, self._on_local_change, self.can_send_content)
+                self.clipboard_manager.on_copy(
+                    self.send, self._on_local_change, self.can_send_content, self.outbound_content_limit
+                )
 
             total_ms = 0
             while self.is_connected is False:
@@ -318,12 +344,20 @@ class P2PManager(ReconnectMixin, WSInterface):
             return True
 
         device_id = data.get("deviceId")
+        if not is_valid_signaling_id(device_id):
+            logging.warning("Rejecting signaling message type=%s with an invalid device id", msg_type)
+            return False
+        for field in ("fromPeerId", "peerId"):
+            if field in data and not is_valid_signaling_id(data[field]):
+                logging.warning("Rejecting signaling message type=%s with an invalid %s", msg_type, field)
+                return False
 
         if msg_type == "DEVICE_ANNOUNCE":
-            if not device_id or not data.get("publicKey"):
-                logging.warning("Rejecting DEVICE_ANNOUNCE without identity")
+            announced_pem = data.get("publicKey")
+            if (not isinstance(announced_pem, str) or not announced_pem
+                    or len(announced_pem) > self.MAX_PUBLIC_KEY_LENGTH):
+                logging.warning("Rejecting DEVICE_ANNOUNCE without a valid identity")
                 return False
-            announced_pem = data["publicKey"]
             if self._trust_store.is_trusted(device_id):
                 stored = self._trust_store.get_public_pem(device_id)
                 if stored != announced_pem:
@@ -346,20 +380,18 @@ class P2PManager(ReconnectMixin, WSInterface):
                     device_id,
                     data.get("fingerprint"),
                 )
-            self._pending_public_keys[device_id] = announced_pem
+            _remember(self._pending_public_keys, device_id, announced_pem, self.MAX_KNOWN_DEVICES)
             peer_id = data.get("peerId") or data.get("fromPeerId")
             if peer_id:
-                self._peer_id_to_device[peer_id] = device_id
+                _remember(self._peer_id_to_device, peer_id, device_id, self.MAX_ROOM_PEERS)
             return True
 
         # OFFER/ANSWER/ICE/PAIR_*: pin verification to trusted/pending store PEM only.
         # Never trust publicKey from the message body (prevents key-injection spoofing).
-        public_pem = None
-        if device_id:
-            public_pem = self._trust_store.get_public_pem(device_id) or self._pending_public_keys.get(
-                device_id
-            )
-        if not device_id or not public_pem:
+        public_pem = self._trust_store.get_public_pem(device_id) or self._pending_public_keys.get(
+            device_id
+        )
+        if not public_pem:
             logging.warning(
                 "Rejecting unsigned/untrusted signaling message type=%s", msg_type
             )
@@ -374,8 +406,15 @@ class P2PManager(ReconnectMixin, WSInterface):
             return False
         from_peer = data.get("fromPeerId")
         if from_peer:
-            self._peer_id_to_device[from_peer] = device_id
+            _remember(self._peer_id_to_device, from_peer, device_id, self.MAX_ROOM_PEERS)
         return True
+
+    def _is_valid_peer_list(self, peers) -> bool:
+        return (
+            isinstance(peers, list)
+            and len(peers) <= self.MAX_ROOM_PEERS
+            and all(is_valid_signaling_id(peer) for peer in peers)
+        )
 
     async def _on_ws_message_async(self, message):
         try:
@@ -384,6 +423,9 @@ class P2PManager(ReconnectMixin, WSInterface):
             msg_type = data.get("type")
 
             if msg_type == "ASSIGNED_ID":
+                if not is_valid_signaling_id(data.get("peerId")):
+                    logging.warning("Ignoring ASSIGNED_ID with an invalid peer id")
+                    return
                 if self.my_peer_id is not None and self.my_peer_id != data["peerId"]:
                     await self._cleanup_peer_connections()
                 self.my_peer_id = data["peerId"]
@@ -393,6 +435,10 @@ class P2PManager(ReconnectMixin, WSInterface):
                     self._pending_peer_list = None
                     await self._handle_peer_list(pending)
             elif msg_type == "PEER_LIST":
+                if not self._is_valid_peer_list(data.get("peers")):
+                    logging.warning("Ignoring PEER_LIST that is malformed or larger than %s peers",
+                                    self.MAX_ROOM_PEERS)
+                    return
                 await self._handle_peer_list(data["peers"])
             elif msg_type in {
                 "OFFER",
@@ -427,7 +473,8 @@ class P2PManager(ReconnectMixin, WSInterface):
                 elif msg_type == "PAIR_ACCEPT":
                     device_id = data.get("deviceId")
                     pem = data.get("publicKey")
-                    if device_id and pem:
+                    if (device_id and isinstance(pem, str) and pem
+                            and len(pem) <= self.MAX_PUBLIC_KEY_LENGTH):
                         self._trust_store.trust(device_id, pem, label="paired")
 
         except Exception:
@@ -1043,6 +1090,23 @@ class P2PManager(ReconnectMixin, WSInterface):
         self.reset_sending_fragment_id()
         self.loop.call_soon_threadsafe(self.reset_receiving_fragments)
 
+    def outbound_content_limit(self) -> int:
+        """
+        Largest original content, in bytes, that _send can possibly deliver.
+
+        _send refuses a wire payload above the local limit and an envelope that
+        needs more than MAX_RECEIVING_FRAGMENTS fragments. Base64 turns every 3
+        bytes into 4, once for images and files and again after encryption, so
+        larger content is always refused; checking first avoids reading it.
+        """
+        def base64_input_limit(encoded_limit):
+            return encoded_limit // 4 * 3
+
+        wire_limit = self.MAX_RECEIVING_FRAGMENTS * FRAGMENT_SIZE
+        if self.config.data.get("cipher_enabled"):
+            wire_limit = base64_input_limit(wire_limit)
+        return base64_input_limit(min(self._incoming_size_limit(), wire_limit))
+
     def can_send_content(self, size):
         return any(channel.readyState == "open" and allows_content(self._peer_receive_limits.get(peer), size)
                    for peer, channel in self.data_channels.copy().items())
@@ -1248,7 +1312,14 @@ class P2PManager(ReconnectMixin, WSInterface):
         local_limit = self.config.data.get("max_clipboard_size_local_limit_bytes")
         if local_limit is not None and local_limit > 0 and raw_size > local_limit:
             return False
-        return isinstance(payload, str) and len(payload.encode("utf-8")) <= FRAGMENT_SIZE * 2
+        return self._fits_one_fragment(payload)
+
+    @staticmethod
+    def _fits_one_fragment(payload) -> bool:
+        # A character is at least one UTF-8 byte, so the length check alone
+        # refuses oversized strings before anything is encoded.
+        return (isinstance(payload, str) and len(payload) <= FRAGMENT_SIZE * 2
+                and len(payload.encode("utf-8")) <= FRAGMENT_SIZE * 2)
 
     def _receive(self, frame: any, peer_id=None) -> str:
         generation = self._send_generation
@@ -1272,6 +1343,11 @@ class P2PManager(ReconnectMixin, WSInterface):
             payload = body["payload"]
             payload_type = body.get("type", "text")
             metadata = body.get("metadata")
+            if metadata is None and not self._fits_one_fragment(payload):
+                # Without metadata none of the fragment or stream caps below
+                # apply, so such a message is held to the size of one fragment.
+                logging.warning("Rejected oversized P2P message without fragment metadata")
+                return
             if metadata is not None and not self._is_valid_fragment_metadata(metadata, payload):
                 self.reset_receiving_fragments()
                 logging.warning("Rejected invalid P2P fragment metadata")
@@ -1326,11 +1402,6 @@ class P2PManager(ReconnectMixin, WSInterface):
                     return
                 self._stream_received_bytes[stream_id] = new_total
 
-            if metadata is None or metadata["index"] == 0:
-                self.reset_sending_fragment_id()
-                self.clipboard_manager.cancel_preparation()
-                generation = self._send_generation
-
             # Fragmented message handling
             if metadata is not None and metadata["isFragmented"]:
                 self._prune_stale_receiving_fragments()
@@ -1378,36 +1449,9 @@ class P2PManager(ReconnectMixin, WSInterface):
 
             if generation != self._send_generation:
                 return
-            self.reset_receiving_fragments()
 
-            # Reassembled payload is either a v2 envelope JSON or legacy ciphertext/plain.
-            allow_legacy = bool(self.config.data.get("allow_legacy_v1"))
             try:
-                if isinstance(payload, str) and payload.startswith("{"):
-                    envelope = json.loads(payload)
-                    if isinstance(envelope, dict) and "payload" in envelope:
-                        payload, payload_type = unwrap_inbound(
-                            envelope,
-                            cipher_manager=self.cipher_manager,
-                            cipher_enabled=bool(self.config.data["cipher_enabled"]),
-                            replay_cache=self.replay_cache,
-                            local_device_id=self.config.data.get("device_id") or None,
-                            allow_legacy_v1=allow_legacy,
-                        )
-                    elif self.config.data["cipher_enabled"]:
-                        # Bare {nonce,ciphertext,tag} from a pre-3.2.0 peer: no
-                        # envelope, so none of the v2 checks above apply.
-                        payload = decrypt_legacy_blob(
-                            payload,
-                            cipher_manager=self.cipher_manager,
-                            allow_legacy_v1=allow_legacy,
-                        )
-                elif self.config.data["cipher_enabled"]:
-                    payload = decrypt_legacy_blob(
-                        payload,
-                        cipher_manager=self.cipher_manager,
-                        allow_legacy_v1=allow_legacy,
-                    )
+                payload, payload_type = self._unwrap_received(payload, payload_type)
             except ValueError as e:
                 logging.warning(f"Rejected inbound P2P message: {e}")
                 return
@@ -1415,6 +1459,12 @@ class P2PManager(ReconnectMixin, WSInterface):
             payload = self.clipboard_manager.decode_inbound_content(payload, payload_type)
             if generation != self._send_generation:
                 return
+            # Only authenticated content may supersede what this device is
+            # sending; an unverified first fragment must not cancel it.
+            self.reset_receiving_fragments()
+            self.reset_sending_fragment_id()
+            self.clipboard_manager.cancel_preparation()
+            generation = self._send_generation
             if self.clipboard_manager.has_clipboard_changed(payload, payload_type):
                 self.reset_receiving_fragments()
                 self.clipboard_manager.content_to_clipboard(
@@ -1427,6 +1477,43 @@ class P2PManager(ReconnectMixin, WSInterface):
         except Exception as e:
             self.reset_receiving_fragments()
             logging.error(f"Failed to receive data: {e}")
+
+    def _unwrap_received(self, payload: str, payload_type: str) -> tuple[str, str]:
+        """
+        Authenticate a reassembled message. Raises ValueError when it is refused.
+
+        Every message goes through unwrap_inbound, with or without encryption,
+        so version, replay, timestamp and self-origin checks always apply.
+        Anything without a protocol v2 envelope is legacy and needs the
+        allow_legacy_v1 opt-in.
+        """
+        allow_legacy = bool(self.config.data.get("allow_legacy_v1"))
+        envelope = None
+        if payload.startswith("{"):
+            try:
+                envelope = json.loads(payload)
+            except ValueError:
+                envelope = None
+        if isinstance(envelope, dict) and "payload" in envelope:
+            return unwrap_inbound(
+                envelope,
+                cipher_manager=self.cipher_manager,
+                cipher_enabled=bool(self.config.data["cipher_enabled"]),
+                replay_cache=self.replay_cache,
+                local_device_id=self.config.data.get("device_id") or None,
+                allow_legacy_v1=allow_legacy,
+            )
+        if not allow_legacy:
+            raise ValueError(
+                "Rejected P2P message without a protocol v2 envelope. "
+                "Upgrade all devices to 3.2.0+, or set allow_legacy_v1."
+            )
+        if self.config.data["cipher_enabled"]:
+            # Bare {nonce,ciphertext,tag} from a pre-3.2.0 peer.
+            payload = decrypt_legacy_blob(
+                payload, cipher_manager=self.cipher_manager, allow_legacy_v1=True
+            )
+        return payload, payload_type
 
     @staticmethod
     def fragment_string(s: str, fragment_size: int = FRAGMENT_SIZE, check_current=lambda: None) -> list[str]:

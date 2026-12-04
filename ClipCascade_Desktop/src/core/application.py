@@ -41,7 +41,9 @@ class Application:
         mutex_identifier=MUTEX_NAME,
     ):
         self._macos_shutdown_complete = False
-        self.update_checker = UpdateChecker(self.get_version_update_status)
+        self.update_checker = UpdateChecker(
+            self.get_version_update_status, enabled=self._update_notifications_enabled
+        )
         try:
             self.log_file_path = os.path.join(
                 get_program_files_directory(), log_file_path
@@ -263,6 +265,10 @@ class Application:
 
     def _get_ws_manager(self):
         return self.transport_manager
+
+    def _update_notifications_enabled(self) -> bool:
+        config = getattr(self, "config", None)
+        return config is not None and bool(config.data.get("update_notifications", True))
 
     def get_version_update_status(self) -> list | None:
         """

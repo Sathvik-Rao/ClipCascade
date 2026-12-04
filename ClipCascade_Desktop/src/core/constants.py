@@ -200,6 +200,7 @@ LOG_LEVEL = logging.INFO  # Use valid levels: DEBUG, INFO, WARNING, ERROR, CRITI
 DATA_FILE_NAME = "DATA"
 MAX_SIZE = 1048576  # 1 MiB
 FRAGMENT_SIZE = 15360  # 15 KiB
+MAX_TRANSFER_FILES = 1000  # Files in one clipboard item, sent or received
 SUBSCRIPTION_DESTINATION = "/user/queue/cliptext"
 SEND_DESTINATION = "/app/cliptext"
 LOGIN_URL = "/login"

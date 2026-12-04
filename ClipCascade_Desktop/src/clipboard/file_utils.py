@@ -4,11 +4,39 @@ import json
 import os
 from urllib.parse import unquote, urlsplit
 
+_RESERVED_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + [prefix + digit for prefix in ("COM", "LPT") for digit in "123456789\u00b9\u00b2\u00b3"]
+)
+
+
+def check_portable_filename(filename):
+    """
+    Refuse a received file name that is unsafe on any desktop platform.
+
+    Windows opens a device for CON, NUL and the like whatever the extension,
+    treats "name:stream" as an NTFS alternate data stream, and drops trailing
+    dots and spaces, so "a.txt." would resolve to an existing "a.txt". Files
+    travel between platforms, so the same rules apply everywhere.
+    """
+    if not isinstance(filename, str) or not filename or filename in (".", ".."):
+        raise ValueError(f"Invalid file name: {filename!r}")
+    if any(c in filename for c in ("/", "\\", ":")):
+        raise ValueError(f"File name contains a path or stream separator: {filename!r}")
+    if any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F for c in filename):
+        raise ValueError(f"File name contains control characters: {filename!r}")
+    if filename[-1] in ". ":
+        raise ValueError(f"File name ends with a dot or space: {filename!r}")
+    if filename.split(".", 1)[0].rstrip(" ").upper() in _RESERVED_DEVICE_NAMES:
+        raise ValueError(f"File name is a reserved device name: {filename!r}")
+
 
 def save_download_file(directory, filename, content, reserved_names=()):
     """Save a new copy without replacing an existing file, even between sessions."""
-    if not filename or filename in (".", "..") or any(c in filename for c in ("/", "\\", "\0")):
-        raise ValueError(f"Invalid download filename: {filename!r}")
+    try:
+        check_portable_filename(filename)
+    except ValueError as error:
+        raise ValueError(f"Invalid download filename: {filename!r}") from error
     if os.path.basename(filename) != filename:
         # On Windows "C:name" carries a drive and is not a bare file name.
         raise ValueError(f"Invalid download filename: {filename!r}")

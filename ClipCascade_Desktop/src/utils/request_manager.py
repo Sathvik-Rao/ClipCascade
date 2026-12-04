@@ -1,5 +1,7 @@
 import json
 import logging
+from urllib.parse import urljoin, urlsplit
+
 import requests
 from core.constants import *
 from core.config import Config
@@ -23,20 +25,36 @@ class RequestManager:
         """
         return f"JSESSIONID={cookie.get('JSESSIONID', '')};"
 
+    @staticmethod
+    def _origin(url: str) -> tuple:
+        parts = urlsplit(url.strip())
+        scheme = parts.scheme.lower()
+        return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
+
     def login(self) -> tuple[bool, str, dict]:
         try:
-            Config.validate_server_url(self.config.data["server_url"])
+            server_url = self.config.data["server_url"]
+            Config.validate_server_url(server_url)
+            login_url = server_url + LOGIN_URL
             session = requests.Session()
 
-            # Fetch the login page to get the CSRF token
+            # Redirects are never followed during login. requests would carry
+            # the session cookie, and for 307/308 the password itself, to any
+            # host the Location names, past the server URL policy check.
             response = session.get(
-                self.config.data["server_url"] + LOGIN_URL,
+                login_url,
                 verify=self._verify(),
                 timeout=self.DEFAULT_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
 
             if response.status_code != 200:
                 msg = f"Failed to fetch login page: {response.status_code}"
+                if response.is_redirect:
+                    msg += (
+                        f" (redirected to {urljoin(login_url, response.headers['Location'])}). "
+                        "Use the address the server redirects to as the server URL."
+                    )
                 logging.error(msg)
                 return False, msg, None
 
@@ -58,24 +76,34 @@ class RequestManager:
                 "_csrf": csrf_token,
             }
             response = session.post(
-                self.config.data["server_url"] + LOGIN_URL,
+                login_url,
                 data=form_data,
                 verify=self._verify(),
                 timeout=self.DEFAULT_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
-            if (
-                response.status_code == 200
-                and "bad credentials" not in response.text.lower()
-            ):
-                # login successful
+            if response.is_redirect:
+                # The server answers a login with a redirect: to "/" on
+                # success, back to the login page on failure. Only a target on
+                # the same origin is acceptable, and it is not followed.
+                target = urljoin(login_url, response.headers["Location"])
+                if self._origin(target) != self._origin(server_url):
+                    msg = f"Login failed: the server redirected to another origin ({target})"
+                    logging.error(msg)
+                    return False, msg, None
+                succeeded = not urlsplit(target).path.rstrip("/").endswith(LOGIN_URL)
+            else:
+                succeeded = (
+                    response.status_code == 200
+                    and "bad credentials" not in response.text.lower()
+                )
+            if succeeded:
                 cookie = session.cookies.get_dict()
                 logging.info(f"Login successful: {response.status_code}")
                 return True, "Login successful", cookie
-            else:
-                # login failed
-                msg = f"Login failed: {response.status_code}"
-                logging.error(msg)
-                return False, msg, None
+            msg = f"Login failed: {response.status_code}"
+            logging.error(msg)
+            return False, msg, None
         except Exception as e:
             msg = f"An error occurred during login: {e}"
             logging.error(msg)
