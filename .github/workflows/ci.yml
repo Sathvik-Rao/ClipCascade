@@ -91,10 +91,36 @@ jobs:
           for f in docker-compose.yml docker-compose-multi-users.yml \
                    docker-compose-limitless-data-transfer.yml \
                    docker-compose-stomp-external-broker.yml; do
-            rendered=$(docker compose -f "$f" config) || { echo "$f: config failed"; status=1; continue; }
-            if ! echo "$rendered" | grep -q 'host_ip: 127.0.0.1'; then
-              echo "$f: does not default to a loopback bind"
-              echo "$rendered" | grep -A4 'ports:'
+            rendered=$(docker compose -f "$f" config --format json) \
+              || { echo "$f: config failed"; status=1; continue; }
+            # Every published port of every service, not just one of them.
+            exposed=$(echo "$rendered" | jq -r '.services | to_entries[] | .key as $s
+              | (.value.ports // [])[] | select((.host_ip // "") != "127.0.0.1")
+              | "\($s) publishes \(.published // "?") on \(.host_ip // "every interface")"')
+            if [ -n "$exposed" ]; then
+              echo "$f: $exposed"
+              status=1
+            fi
+          done
+          exit $status
+      # The reverse-proxy overlays: they must render, and the ClipCascade
+      # backend itself may be reached only through the proxy (or loopback).
+      - name: Reverse-proxy overlays keep the backend private
+        working-directory: ClipCascade_Server/reverse-proxy
+        run: |
+          export CC_ALLOWED_ORIGINS=https://clipboard.example.com CC_INITIAL_ADMIN_PASSWORD=dummy \
+                 CC_SERVER_DB_PASSWORD="dummy-file dummy-user" DOMAIN=clipboard.example.com \
+                 ACME_EMAIL=ops@example.com PROXY_NETWORK=proxy
+          status=0
+          for overlay in compose.caddy.yml compose.nginx.yml compose.traefik.yml \
+                         compose.existing-proxy.yml compose.host-proxy.yml; do
+            rendered=$(docker compose -f compose.yml -f "$overlay" config --format json) \
+              || { echo "$overlay: config failed"; status=1; continue; }
+            exposed=$(echo "$rendered" | jq -r '(.services.clipcascade.ports // [])[]
+              | select((.host_ip // "") != "127.0.0.1")
+              | "backend publishes \(.published // "?") on \(.host_ip // "every interface")"')
+            if [ -n "$exposed" ]; then
+              echo "$overlay: $exposed"
               status=1
             fi
           done

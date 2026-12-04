@@ -190,7 +190,7 @@ on every client because both inputs participate in key derivation.
 - Revoking signaling does not itself terminate an already-established direct
   WebRTC channel. A client must close its data channels and peer connections when
   its session is revoked or it logs out.
-- Default HTTP inactivity timeout is `525960m`, configurable by the operator.
+- Default HTTP inactivity timeout is `1440m` (24 hours), configurable by the operator with `CC_SESSION_TIMEOUT`.
   Do not assume a live socket refreshes HTTP session activity. Check
   `/validate-session` when resuming or troubleshooting a connection.
 - With session persistence disabled (default), a server restart loses in-memory
@@ -1262,9 +1262,9 @@ Client-relevant server settings (defaults from this tree):
 | `CC_MAX_MESSAGE_SIZE_IN_BYTES` | `0` | Positive value overrides MiB setting |
 | `CC_P2P_STUN_URL` | `stun:stun.l.google.com:19302` | P2P ICE discovery URL |
 | `CC_MAX_WS_GLOBAL_CONNECTIONS` | `-1` | P2P global connection cap; `-1` unlimited |
-| `CC_MAX_WS_CONNECTIONS_PER_USER` | `-1` | P2P per-user connection cap; `-1` unlimited |
-| `CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC` | `-1` | P2P token bucket; nonpositive disables |
-| `CC_SESSION_TIMEOUT` | `525960m` | HTTP session inactivity timeout |
+| `CC_MAX_WS_CONNECTIONS_PER_USER` | `-1` | Per-user connection cap (P2P and P2S); `-1` unlimited |
+| `CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC` | `50` | P2P token bucket; nonpositive disables |
+| `CC_SESSION_TIMEOUT` | `1440m` | HTTP session inactivity timeout |
 | `CC_SESSION_PERSISTENCE_ENABLED` | `false` | Opt-in JDBC sessions, H2/PostgreSQL |
 | `CC_SIGNUP_ENABLED` | `false` | Public registration and captcha |
 | `CC_CAPTCHA_DIFFICULTY_PERCENT` | `100` | Captcha presentation difficulty, clamped to 0–100 |

@@ -17,7 +17,13 @@ services:
       CC_SESSION_PERSISTENCE_ENABLED: ${CC_SESSION_PERSISTENCE_ENABLED:-false}
 
       # Reverse Proxy Settings: trust only the proxy on the private backend network.
+      # The framework strategy supplies the public scheme, host and port. The
+      # client address used for login lockouts is resolved separately: only
+      # X-Forwarded-For hops added by a proxy in CC_TRUSTED_PROXY_CIDRS count,
+      # so a client cannot pick its own address. The default covers Docker's
+      # private networks and a proxy on the host's loopback.
       SERVER_FORWARD_HEADERS_STRATEGY: framework
+      CC_TRUSTED_PROXY_CIDRS: ${CC_TRUSTED_PROXY_CIDRS:-172.16.0.0/12,192.168.0.0/16,127.0.0.0/8}
       SERVER_TOMCAT_REDIRECT_CONTEXT_ROOT: "false"
       SERVER_SERVLET_SESSION_COOKIE_SECURE: "true"
     # Only the proxy can reach this port. Do not publish it to the internet.

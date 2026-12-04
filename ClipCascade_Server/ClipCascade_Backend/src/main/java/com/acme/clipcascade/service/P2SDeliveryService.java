@@ -79,6 +79,36 @@ public class P2SDeliveryService {
         }
     }
 
+    private static final String SUBSCRIBED_ATTRIBUTE = P2SDeliveryService.class.getName() + ".subscribed";
+
+    /**
+     * Whether a CONNECT or SUBSCRIBE frame may proceed.
+     *
+     * Each extra socket of one account multiplies the recipient snapshots sent on
+     * every subscribe and disconnect, and each extra subscription on one socket
+     * duplicates every delivery to it. Cap sockets per account when configured,
+     * and allow one clipboard subscription per socket.
+     */
+    public boolean admit(StompHeaderAccessor headers, long maxConnectionsPerUser) {
+        StompCommand command = headers.getCommand();
+        if ((command == StompCommand.CONNECT || command == StompCommand.STOMP)
+                && maxConnectionsPerUser > 0 && headers.getUser() != null) {
+            SimpUser user = users.getUser(headers.getUser().getName());
+            return user == null || user.getSessions().size() < maxConnectionsPerUser;
+        }
+        Map<String, Object> attributes = headers.getSessionAttributes();
+        if (attributes == null) {
+            return true;
+        }
+        if (command == StompCommand.SUBSCRIBE) {
+            return attributes.putIfAbsent(SUBSCRIBED_ATTRIBUTE, Boolean.TRUE) == null;
+        }
+        if (command == StompCommand.UNSUBSCRIBE) {
+            attributes.remove(SUBSCRIBED_ATTRIBUTE);
+        }
+        return true;
+    }
+
     @EventListener
     public synchronized void onConnect(SessionConnectEvent event) {
         var headers = SimpMessageHeaderAccessor.wrap(event.getMessage());
@@ -91,26 +121,38 @@ public class P2SDeliveryService {
     }
 
     @EventListener
-    public synchronized void onDisconnect(SessionDisconnectEvent event) {
-        var attributes = SimpMessageHeaderAccessor.wrap(event.getMessage()).getSessionAttributes();
-        // The same attribute map is retained by inbound tasks queued before socket shutdown.
-        if (attributes != null) attributes.put(CLOSED_ATTRIBUTE, true);
-        receiveLimits.remove(event.getSessionId());
-        binarySessions.remove(event.getSessionId());
-        Subscriber removed = subscribers.remove(event.getSessionId());
-        if (removed != null) pushRecipients(removed.username());
+    public void onDisconnect(SessionDisconnectEvent event) {
+        List<Push> pushes = List.of();
+        synchronized (this) {
+            var attributes = SimpMessageHeaderAccessor.wrap(event.getMessage()).getSessionAttributes();
+            // The same attribute map is retained by inbound tasks queued before socket shutdown.
+            if (attributes != null) attributes.put(CLOSED_ATTRIBUTE, true);
+            receiveLimits.remove(event.getSessionId());
+            binarySessions.remove(event.getSessionId());
+            Subscriber removed = subscribers.remove(event.getSessionId());
+            if (removed != null) pushes = recipientPushes(removed.username());
+        }
+        deliver(pushes);
     }
 
     /** Called after UserDestinationMessageHandler has installed the translated subscription.
      * SessionSubscribeEvent alone can precede broker registration and lose the initial update.
      */
-    public synchronized void subscriptionReady(SimpMessageHeaderAccessor headers) {
+    public void subscriptionReady(SimpMessageHeaderAccessor headers) {
+        List<Push> pushes;
+        synchronized (this) {
+            pushes = subscriptionReadyLocked(headers);
+        }
+        deliver(pushes);
+    }
+
+    private List<Push> subscriptionReadyLocked(SimpMessageHeaderAccessor headers) {
         String session = headers.getSessionId();
         String subscription = headers.getSubscriptionId();
         if (!"/user/queue/cliptext".equals(headers.getDestination()) || session == null
-                || subscription == null || headers.getUser() == null) return;
+                || subscription == null || headers.getUser() == null) return List.of();
         Map<String, Object> attributes = headers.getSessionAttributes();
-        if (attributes != null && Boolean.TRUE.equals(attributes.get(CLOSED_ATTRIBUTE))) return;
+        if (attributes != null && Boolean.TRUE.equals(attributes.get(CLOSED_ATTRIBUTE))) return List.of();
         boolean binary = attributes != null && Boolean.TRUE.equals(attributes.get(BINARY_ATTRIBUTE));
         boolean updates = attributes != null && Boolean.TRUE.equals(attributes.get(UPDATES_ATTRIBUTE));
         if (binary) binarySessions.add(session);
@@ -119,26 +161,54 @@ public class P2SDeliveryService {
             state = new Subscriber(headers.getUser().getName(), binary, updates, new HashSet<>());
             subscribers.put(session, state);
         }
-        if (state.subscriptions().add(subscription)) pushRecipients(state.username());
+        return state.subscriptions().add(subscription) ? recipientPushes(state.username()) : List.of();
     }
 
-    public synchronized void subscriptionRemoved(SimpMessageHeaderAccessor headers) {
-        Subscriber state = subscribers.get(headers.getSessionId());
-        if (state == null || !state.subscriptions().remove(headers.getSubscriptionId())) return;
-        if (!state.subscriptions().isEmpty()) return;
-        subscribers.remove(headers.getSessionId());
-        binarySessions.remove(headers.getSessionId());
-        pushRecipients(state.username());
+    public void subscriptionRemoved(SimpMessageHeaderAccessor headers) {
+        List<Push> pushes;
+        synchronized (this) {
+            Subscriber state = subscribers.get(headers.getSessionId());
+            if (state == null || !state.subscriptions().remove(headers.getSubscriptionId())) return;
+            if (!state.subscriptions().isEmpty()) return;
+            subscribers.remove(headers.getSessionId());
+            binarySessions.remove(headers.getSessionId());
+            pushes = recipientPushes(state.username());
+        }
+        deliver(pushes);
     }
 
     /** Full snapshots also repair dropped updates; clipboard traffic is never required. */
     @Scheduled(fixedDelay = 20_000, initialDelay = 20_000)
-    public synchronized void refreshRecipientUpdates() {
-        subscribers.values().stream().filter(Subscriber::updates).map(Subscriber::username)
-                .collect(Collectors.toSet()).forEach(this::pushRecipients);
+    public void refreshRecipientUpdates() {
+        List<Push> pushes = new java.util.ArrayList<>();
+        synchronized (this) {
+            subscribers.values().stream().filter(Subscriber::updates).map(Subscriber::username)
+                    .collect(Collectors.toSet()).forEach(username -> pushes.addAll(recipientPushes(username)));
+        }
+        deliver(pushes);
     }
 
-    private void pushRecipients(String username) {
+    private record Push(String session, Map<String, Object> snapshot) {}
+
+    /**
+     * Sends recipient snapshots outside the service lock, so a slow socket
+     * cannot stall subscribe and disconnect handling for every other user.
+     */
+    private void deliver(List<Push> pushes) {
+        for (Push push : pushes) {
+            var target = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
+            target.setSessionId(push.session());
+            target.setLeaveMutable(true);
+            try {
+                messaging.convertAndSendToUser(push.session(), DESTINATION, push.snapshot(), target.getMessageHeaders());
+            } catch (org.springframework.messaging.MessagingException failure) {
+                org.slf4j.LoggerFactory.getLogger(P2SDeliveryService.class)
+                        .debug("Could not push recipient update to disconnected session", failure);
+            }
+        }
+    }
+
+    private List<Push> recipientPushes(String username) {
         List<Map<String, Object>> peers = subscribers.entrySet().stream()
                 .filter(entry -> entry.getValue().username().equals(username))
                 .limit(257) // Oversized snapshots invalidate the cache and use legacy fallback.
@@ -146,20 +216,14 @@ public class P2SDeliveryService {
                 .toList();
         Map<String, Object> snapshot = Map.of("_cc_control", "relay-recipients", "version", 1,
                 "epoch", updatesEpoch, "revision", ++updatesRevision, "format", "ccb1", "recipients", peers);
+        List<Push> pushes = new java.util.ArrayList<>();
         for (var entry : subscribers.entrySet()) {
             Subscriber recipient = entry.getValue();
             // Sending control data requires explicit opt-in, even for binary-capable clients.
             if (!recipient.updates() || !recipient.username().equals(username)) continue;
-            var target = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
-            target.setSessionId(entry.getKey());
-            target.setLeaveMutable(true);
-            try {
-                messaging.convertAndSendToUser(entry.getKey(), DESTINATION, snapshot, target.getMessageHeaders());
-            } catch (org.springframework.messaging.MessagingException failure) {
-                org.slf4j.LoggerFactory.getLogger(P2SDeliveryService.class)
-                        .debug("Could not push recipient update to disconnected session", failure);
-            }
+            pushes.add(new Push(entry.getKey(), snapshot));
         }
+        return pushes;
     }
 
     public Map<String, Object> recipients(String username) {

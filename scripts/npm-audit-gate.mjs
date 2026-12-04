@@ -5,11 +5,48 @@
 // carry a review date. An expired exception fails the gate, so it cannot be
 // forgotten.
 //
-// Usage (from ClipCascade_Mobile/src):
+// Usage (from ClipCascade_Mobile/src, after npm ci):
 //   npm audit --omit=dev --json > audit.json || true
 //   node ../../scripts/npm-audit-gate.mjs audit.json
 
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+
+// Dependency paths (lists of package names from the root) that end at `name`,
+// read from `npm ls` in the current directory.
+function dependencyPaths(name) {
+  let tree;
+  try {
+    tree = JSON.parse(
+      execFileSync("npm", ["ls", name, "--all", "--omit=dev", "--json"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      }),
+    );
+  } catch (error) {
+    // npm ls exits non-zero on tree problems but still prints JSON.
+    tree = JSON.parse(error.stdout || "{}");
+  }
+  const paths = [];
+  const walk = (node, trail) => {
+    for (const [child, info] of Object.entries(node.dependencies || {})) {
+      const next = [...trail, child];
+      if (child === name) paths.push(next);
+      walk(info, next);
+    }
+  };
+  walk(tree, []);
+  return paths;
+}
+
+function reachedOnlyVia(exception) {
+  if (!exception.onlyVia) return true;
+  const paths = dependencyPaths(exception.package);
+  return (
+    paths.length > 0 &&
+    paths.every((path) => path.slice(0, -1).some((hop) => exception.onlyVia.includes(hop)))
+  );
+}
 
 const EXCEPTIONS = [
   {
@@ -21,6 +58,9 @@ const EXCEPTIONS = [
       "parses untrusted files. The fixed image-size 2.x has an incompatible API that the " +
       "metro version react-native 0.80 pins cannot load; newer metro dropped the dependency.",
     reviewBy: "2027-03-01",
+    // Checked against the installed tree: every path to the package must pass
+    // through one of these, or the exception does not apply.
+    onlyVia: ["metro"],
   },
 ];
 
@@ -54,7 +94,8 @@ for (const [name, vulnerability] of Object.entries(report.vulnerabilities)) {
     const id = advisoryId(via.url);
     const exception = EXCEPTIONS.find((e) => e.package === name && id && e.ids.includes(id));
     const line = `${name} ${via.severity} ${id || via.url || via.title}`;
-    if (exception) allowed.push(line);
+    if (exception && reachedOnlyVia(exception)) allowed.push(line);
+    else if (exception) failures.push(`${line} (now reachable outside ${exception.onlyVia.join(", ")})`);
     else failures.push(line);
   }
 }

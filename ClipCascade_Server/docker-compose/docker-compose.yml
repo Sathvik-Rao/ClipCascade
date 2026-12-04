@@ -109,14 +109,14 @@ services:
       # - CC_MAX_WS_GLOBAL_CONNECTIONS=-1
 
       # # ⚙️ Maximum number of WebSocket connections allowed per user (default: -1 for unlimited).
-      # # Supported only in P2P mode.
+      # # Applies in P2P and P2S mode.
       # # Note: This value represents the maximum connections allowed per individual user.
       # - CC_MAX_WS_CONNECTIONS_PER_USER=-1
 
       # # ⚙️ Maximum P2P signaling messages allowed per WebSocket session per second.
       # # Short bursts up to this limit are allowed; excess messages are dropped.
-      # # Set to 0 or less to disable the limiter. Default: -1 (disabled)
-      # - CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC=-1
+      # # Set to 0 or less to disable the limiter. Default: 50
+      # - CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC=50
 
       # # ------------------------------------------------- # #
       # #    Brute Force Attack (BFA) Protection Settings   # #

@@ -8,6 +8,8 @@ import org.springframework.web.context.request.ServletRequestAttributes;
 
 import com.acme.clipcascade.constants.IpResolverConstants;
 
+import jakarta.servlet.ServletRequest;
+import jakarta.servlet.ServletRequestWrapper;
 import jakarta.servlet.http.HttpServletRequest;
 
 public class IpAddressResolver {
@@ -21,7 +23,25 @@ public class IpAddressResolver {
         }
 
         HttpServletRequest request = ((ServletRequestAttributes) requestAttributes).getRequest();
-        return resolve(request, System.getenv("CC_TRUSTED_PROXY_CIDRS"), forwardedHeader());
+        return resolve(socketRequest(request), System.getenv("CC_TRUSTED_PROXY_CIDRS"), forwardedHeader());
+    }
+
+    /**
+     * The request as the servlet container received it, beneath any wrappers.
+     *
+     * With SERVER_FORWARD_HEADERS_STRATEGY=framework, Spring's
+     * ForwardedHeaderFilter wraps the request so getRemoteAddr() returns the
+     * left-most X-Forwarded-For or Forwarded "for" value — whatever the client
+     * sent, when a proxy appends to the header — and hides the forwarding
+     * headers. Resolving from the unwrapped request keeps the socket peer and
+     * the full header, so CC_TRUSTED_PROXY_CIDRS still decides which hops count.
+     */
+    static HttpServletRequest socketRequest(HttpServletRequest request) {
+        ServletRequest current = request;
+        while (current instanceof ServletRequestWrapper wrapper) {
+            current = wrapper.getRequest();
+        }
+        return current instanceof HttpServletRequest original ? original : request;
     }
 
     /**

@@ -138,7 +138,11 @@ public class SecurityConfiguration {
 						.referrerPolicy(referrer -> referrer.policy(
 								org.springframework.security.web.header.writers.ReferrerPolicyHeaderWriter.ReferrerPolicy.NO_REFERRER)))
 				.sessionManagement(session -> session
-						.sessionCreationPolicy(SessionCreationPolicy.ALWAYS) // Always create a new session
+						// Create a session only when one is needed (login, CSRF token,
+						// captcha). ALWAYS gave every anonymous request a session, which
+						// with JDBC persistence meant one stored row per /health or
+						// /assets request for the whole session timeout.
+						.sessionCreationPolicy(SessionCreationPolicy.IF_REQUIRED)
 						.maximumSessions(-1) // Allow unlimited sessions
 						.sessionRegistry(sessionRegistry) // Use the session registry
 						.expiredSessionStrategy(new CustomExpiredSession())) // Custom expired session strategy

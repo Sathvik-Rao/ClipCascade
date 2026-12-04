@@ -365,23 +365,50 @@ public class ClipCascadeController {
         return new RestTemplate(requestFactory);
     }
 
+    // Any signed-in user can ask for this and the dashboard does on every load,
+    // so one upstream fetch is shared for a while instead of one per request.
+    private static final long LATEST_VERSION_CACHE_MS = 60 * 60 * 1000L;
+    private final Object latestVersionLock = new Object();
+    private volatile Map<?, ?> latestVersionCache;
+    private volatile long latestVersionFetchedAt;
+    private static final long LATEST_VERSION_RETRY_MS = 5 * 60 * 1000L;
+    private volatile long latestVersionFailedAt;
+
     @GetMapping("/latest-server-version")
     public ResponseEntity<?> getLatestServerVersion() {
         return ResponseEntityUtil.executeWithResponse(() -> {
             if (!clipCascadeProperties.isUpdateCheckEnabled()) {
                 return Collections.singletonMap("server", ServerConstants.APP_VERSION);
             }
+            return cachedLatestVersion();
+        });
+    }
 
+    private Map<?, ?> cachedLatestVersion() {
+        Map<?, ?> cached = latestVersionCache;
+        if (cached != null && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+            return cached;
+        }
+        synchronized (latestVersionLock) {
+            if (latestVersionCache != null
+                    && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+                return latestVersionCache;
+            }
+            if (System.currentTimeMillis() - latestVersionFailedAt < LATEST_VERSION_RETRY_MS) {
+                throw new IllegalStateException("Latest version lookup failed recently");
+            }
             try {
-                RestTemplate restTemplate = restTemplateWithTimeouts();
-                String versionJson = restTemplate.getForObject(
+                String versionJson = restTemplateWithTimeouts().getForObject(
                         ServerConstants.VERSION_URL, String.class);
-                ObjectMapper objectMapper = new ObjectMapper();
-                return objectMapper.readValue(versionJson, Map.class);
+                Map<?, ?> fetched = new ObjectMapper().readValue(versionJson, Map.class);
+                latestVersionCache = fetched;
+                latestVersionFetchedAt = System.currentTimeMillis();
+                return fetched;
             } catch (Exception e) {
+                latestVersionFailedAt = System.currentTimeMillis();
                 throw new RuntimeException(e);
             }
-        });
+        }
     }
 
     @GetMapping("/admin/websocket-stats")

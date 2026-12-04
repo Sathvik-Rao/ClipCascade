@@ -10,6 +10,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.security.core.session.SessionInformation;
+import org.springframework.security.core.session.SessionRegistry;
 import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.stereotype.Service;
 import org.springframework.web.socket.CloseStatus;
@@ -24,9 +26,35 @@ public class LiveWebSocketService {
     private static final Logger logger = LoggerFactory.getLogger(LiveWebSocketService.class);
     private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
     private final JdbcIndexedSessionRepository persistentSessions;
+    // Looked up lazily: the registry is built by the security configuration,
+    // which itself depends on this service.
+    private final ObjectProvider<SessionRegistry> sessionRegistry;
 
-    public LiveWebSocketService(ObjectProvider<JdbcIndexedSessionRepository> repositories) {
+    public LiveWebSocketService(ObjectProvider<JdbcIndexedSessionRepository> repositories,
+            ObjectProvider<SessionRegistry> sessionRegistry) {
         this.persistentSessions = repositories.getIfAvailable();
+        this.sessionRegistry = sessionRegistry;
+    }
+
+    /**
+     * Whether the HTTP login behind a WebSocket upgrade is still valid. An upgrade
+     * can pass HTTP authentication just before a logout, password change or admin
+     * revoke runs, and would otherwise keep a live socket afterwards.
+     */
+    private boolean loginStillValid(WebSocketSession session) {
+        String loginId = (String) session.getAttributes().get(HTTP_SESSION_ID_ATTR_NAME);
+        if (loginId == null) {
+            return false;
+        }
+        if (persistentSessions != null) {
+            return persistentSessions.findById(loginId) != null;
+        }
+        SessionRegistry registry = sessionRegistry.getIfAvailable();
+        if (registry == null) {
+            return true;
+        }
+        SessionInformation info = registry.getSessionInformation(loginId);
+        return info != null && !info.isExpired();
     }
 
     public HttpSessionHandshakeInterceptor sessionHandshakeInterceptor() {
@@ -40,12 +68,8 @@ public class LiveWebSocketService {
                 sessions.put(session.getId(), session);
                 try {
                     super.afterConnectionEstablished(session);
-                    // Catch upgrades that passed HTTP authentication just before JDBC logout.
-                    if (persistentSessions != null && session.isOpen()) {
-                        String loginId = (String) session.getAttributes().get(HTTP_SESSION_ID_ATTR_NAME);
-                        if (loginId == null || persistentSessions.findById(loginId) == null) {
-                            disconnect(session);
-                        }
+                    if (session.isOpen() && !loginStillValid(session)) {
+                        disconnect(session);
                     }
                 } catch (Exception ex) {
                     sessions.remove(session.getId(), session);

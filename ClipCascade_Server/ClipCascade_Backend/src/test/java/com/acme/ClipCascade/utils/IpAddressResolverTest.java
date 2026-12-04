@@ -182,4 +182,21 @@ class IpAddressResolverTest {
                 IpAddressResolver.resolve(
                         req("10.0.0.1", "X-Forwarded-For", "1.2.3.4"), "  ", "X-Forwarded-For"));
     }
+
+    @Test
+    void forwardedHeaderFilterWrapperCannotChooseTheAddress() throws Exception {
+        // What SERVER_FORWARD_HEADERS_STRATEGY=framework does: the wrapped
+        // request reports the left-most forwarded value as the remote address.
+        MockHttpServletRequest original = new MockHttpServletRequest();
+        original.setRemoteAddr("203.0.113.9");
+        original.addHeader("X-Forwarded-For", "1.2.3.4");
+        jakarta.servlet.http.HttpServletRequest[] wrapped = new jakarta.servlet.http.HttpServletRequest[1];
+        new org.springframework.web.filter.ForwardedHeaderFilter().doFilter(
+                original, new org.springframework.mock.web.MockHttpServletResponse(),
+                (req, res) -> wrapped[0] = (jakarta.servlet.http.HttpServletRequest) req);
+        assertEquals("1.2.3.4", wrapped[0].getRemoteAddr());
+
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(wrapped[0]));
+        assertEquals("203.0.113.9", IpAddressResolver.getUserIpAddress());
+    }
 }

@@ -350,7 +350,7 @@ public class ClipCascadeProperties {
      * to preserve existing behavior).
      * Supported only in P2P mode.
      */
-    @Value("${CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC:-1}")
+    @Value("${CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC:50}")
     private int p2pSignalingRateLimitPerSec;
 
     // CAPTCHA difficulty: 0 (easiest) to 100 (hardest). Default: 100.

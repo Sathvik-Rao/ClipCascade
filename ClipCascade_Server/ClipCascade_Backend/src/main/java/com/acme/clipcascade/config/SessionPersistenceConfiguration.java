@@ -13,6 +13,8 @@ import jakarta.servlet.DispatcherType;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
+import org.springframework.boot.autoconfigure.web.ServerProperties;
+import org.springframework.boot.web.server.Cookie;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -94,13 +96,23 @@ public class SessionPersistenceConfiguration {
 
         @Bean
         FilterRegistrationBean<SessionRepositoryFilter<?>>
-                persistentSessionFilter(JdbcIndexedSessionRepository repository) {
+                persistentSessionFilter(JdbcIndexedSessionRepository repository,
+                        ServerProperties serverProperties) {
+            // Honour server.servlet.session.cookie.* (for example
+            // SERVER_SERVLET_SESSION_COOKIE_SECURE=true behind a TLS proxy) the
+            // same way the in-memory session cookie does.
+            Cookie configured = serverProperties.getServlet().getSession().getCookie();
             DefaultCookieSerializer cookies = new DefaultCookieSerializer();
-            cookies.setCookieName("JSESSIONID");
+            cookies.setCookieName(configured.getName() != null ? configured.getName() : "JSESSIONID");
             cookies.setUseBase64Encoding(false);
             cookies.setUseHttpOnlyCookie(true);
-            cookies.setSameSite("Lax");
-            // Secure follows request.isSecure(), including a correctly configured HTTPS proxy.
+            cookies.setSameSite(configured.getSameSite() != null
+                    ? configured.getSameSite().attributeValue() : "Lax");
+            // Without an explicit setting, Secure follows request.isSecure(),
+            // including a correctly configured HTTPS proxy.
+            if (configured.getSecure() != null) {
+                cookies.setUseSecureCookie(configured.getSecure());
+            }
             CookieHttpSessionIdResolver resolver = new CookieHttpSessionIdResolver();
             resolver.setCookieSerializer(cookies);
             SessionRepositoryFilter<?> filter =

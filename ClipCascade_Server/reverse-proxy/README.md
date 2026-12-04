@@ -161,6 +161,10 @@ internet. Do not layer a second bundled proxy over an existing proxy accidentall
 Both options already set `SERVER_FORWARD_HEADERS_STRATEGY=framework` on the
 **ClipCascade server**. The **proxy** must also send the original host, HTTPS
 scheme, and public port. Never trust client-supplied forwarded headers at the edge.
+The client address used for login lockouts comes only from `X-Forwarded-For` hops
+added by a proxy listed in `CC_TRUSTED_PROXY_CIDRS` (default: Docker's private
+networks and loopback). If your proxy's address is outside those ranges, set
+`CC_TRUSTED_PROXY_CIDRS` in `.env`; otherwise every client appears as the proxy.
 If adding a CDN/tunnel in front, explicitly configure trust for that hop; the
 bundled Nginx template assumes it is the HTTPS edge.
 

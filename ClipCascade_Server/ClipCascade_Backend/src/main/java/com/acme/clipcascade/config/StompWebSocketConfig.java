@@ -77,6 +77,10 @@ public class StompWebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 if (!allowed) {
                     throw new AccessDeniedException("STOMP frame not allowed");
                 }
+                P2SDeliveryService service = delivery.getIfAvailable();
+                if (service != null && !service.admit(headers, clipCascadeProperties.getMaxWsConnectionsPerUser())) {
+                    throw new AccessDeniedException("STOMP connection or subscription limit reached");
+                }
                 P2SDeliveryService.recordCapabilities(headers);
                 return message;
             }
@@ -213,11 +217,12 @@ public class StompWebSocketConfig implements WebSocketMessageBrokerConfigurer {
         /*
          * [SEND][EACH CONNECTION]
          * Spring measures the whole send, not transport progress, and zero does NOT
-         * disable this check. Use its largest supported value (about 24.8 days);
-         * the native 60-second write-stall deadline above handles normal failures.
-         * This leaves Spring's per-session queue/buffer protection in place.
+         * disable this check. The native write-stall deadline above resets for every
+         * piece, so a receiver that reads just fast enough would hold an outbound
+         * thread indefinitely without this. Allow the largest message to arrive at
+         * a slow but usable rate, and never less than Spring's 200-second default.
          */
-        registration.setSendTimeLimit(Integer.MAX_VALUE);
+        registration.setSendTimeLimit(sendTimeLimitMs(maxMessageSizeInBytes));
 
         /*
          * [SEND][EACH CONNECTION]
@@ -230,4 +235,13 @@ public class StompWebSocketConfig implements WebSocketMessageBrokerConfigurer {
                 .setSendBufferSizeLimit(maxMessageSizeInBytes); // default : 512 * 1024
     }
 
+    // Slowest delivery rate a receiver may sustain before its session is closed.
+    private static final long MIN_SEND_RATE_BYTES_PER_SEC = 16 * 1024;
+    private static final long MIN_SEND_TIME_LIMIT_MS = 200_000;
+
+    static int sendTimeLimitMs(long maxMessageSizeInBytes) {
+        long limit = Math.max(MIN_SEND_TIME_LIMIT_MS,
+                maxMessageSizeInBytes * 1000 / MIN_SEND_RATE_BYTES_PER_SEC);
+        return (int) Math.min(Integer.MAX_VALUE, limit);
+    }
 }
