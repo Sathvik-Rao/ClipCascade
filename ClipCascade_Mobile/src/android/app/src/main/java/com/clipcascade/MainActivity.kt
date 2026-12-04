@@ -148,7 +148,13 @@ class MainActivity : ReactActivity() {
 
         // Quick Settings tile / explicit capture intent
         if (ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action) {
-            sendToReactNative("CAPTURE_CLIPBOARD_NOW", "trigger", "true")
+            try {
+                reactInstanceManager.currentReactContext
+                    ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    ?.emit("CAPTURE_CLIPBOARD_NOW", null)
+            } catch (e: Exception) {
+                Log.d(TAG, "Clipboard capture skipped: JavaScript is not ready", e)
+            }
         }
     }
 
