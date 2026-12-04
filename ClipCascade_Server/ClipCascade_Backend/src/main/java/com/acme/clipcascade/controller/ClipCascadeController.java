@@ -10,8 +10,9 @@ import java.util.Map;
 import javax.imageio.ImageIO;
 
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.HttpStatus;
 import org.springframework.messaging.handler.annotation.MessageMapping;
-import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.messaging.simp.SimpMessageHeaderAccessor;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.GrantedAuthority;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -35,6 +36,8 @@ import com.acme.clipcascade.service.FacadeUserService;
 import com.acme.clipcascade.service.SessionService;
 import com.acme.clipcascade.service.UserInfoService;
 import com.acme.clipcascade.service.UserService;
+import com.acme.clipcascade.service.OnlineUsersService;
+import com.acme.clipcascade.service.P2SDeliveryService;
 import com.acme.clipcascade.service.WebSocketStatsService;
 import com.acme.clipcascade.utils.ResponseEntityUtil;
 import com.acme.clipcascade.utils.TimeUtility;
@@ -50,9 +53,11 @@ import jakarta.transaction.Transactional;
 
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.bind.annotation.PutMapping;
 
 @Controller
@@ -65,33 +70,36 @@ public class ClipCascadeController {
     private final UserInfoService userInfoService;
     private final SessionService sessionService;
     private final FacadeUserService facadeUserService;
-    private final SimpMessagingTemplate simpMessagingTemplate;
+    private final P2SDeliveryService p2sDelivery;
     private final CaptchaService captchaService;
     private final BruteForceProtectionService bruteForceProtectionService;
     private final WebSocketStatsService webSocketStatsService;
+    private final OnlineUsersService onlineUsersService;
     private final DonationService donationService;
 
     public ClipCascadeController(
             ClipCascadeProperties clipCascadeProperties,
             FacadeUserService facadeUserService,
             UserService userService,
-            @Nullable SimpMessagingTemplate simpMessagingTemplate,
+            @Nullable P2SDeliveryService p2sDelivery,
             CaptchaService captchaService,
             UserInfoService userInfoService,
             SessionService sessionService,
             BruteForceProtectionService bruteForceProtectionService,
             WebSocketStatsService webSocketStatsService,
+            OnlineUsersService onlineUsersService,
             DonationService donationService) {
 
         this.clipCascadeProperties = clipCascadeProperties;
         this.facadeUserService = facadeUserService;
         this.userService = userService;
-        this.simpMessagingTemplate = simpMessagingTemplate;
+        this.p2sDelivery = p2sDelivery;
         this.captchaService = captchaService;
         this.userInfoService = userInfoService;
         this.sessionService = sessionService;
         this.bruteForceProtectionService = bruteForceProtectionService;
         this.webSocketStatsService = webSocketStatsService;
+        this.onlineUsersService = onlineUsersService;
         this.donationService = donationService;
     }
 
@@ -151,15 +159,19 @@ public class ClipCascadeController {
 
     @GetMapping("/admin/advance")
     public String advance(
+            @AuthenticationPrincipal UserPrincipal userPrincipal) {
+        return userPrincipal.isAdmin() ? "redirect:/#advanced" : "redirect:/";
+    }
+
+    @GetMapping("/admin/advance/fragment")
+    public String advanceFragment(
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             Model model) {
-
-        if (userPrincipal.isAdmin()) {
-            model.addAttribute("envVariables", clipCascadeProperties);
-            return "advance"; // advance.html
-        } else {
-            return "redirect:/"; // Redirect to the home page
+        if (!userPrincipal.isAdmin()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN);
         }
+        model.addAttribute("envVariables", clipCascadeProperties);
+        return "advance :: tools";
     }
 
     /**
@@ -172,7 +184,8 @@ public class ClipCascadeController {
     @MessageMapping("/cliptext")
     public void sendPrivateMessage(
             Principal principal,
-            ClipboardData clipboardData) {
+            ClipboardData clipboardData,
+            SimpMessageHeaderAccessor headers) {
 
         if (clipCascadeProperties.isP2pEnabled()) {
             return;
@@ -189,19 +202,7 @@ public class ClipCascadeController {
                 (clipboardData.getType() == null) ? "text" : clipboardData.getType(),
                 clipboardData.getMetadata());
 
-        /**
-         * Send the message to the user's specific queue:
-         * - Destination: "/user/{username}/queue/cliptext"
-         * - Spring resolves the username using the Principal associated with the
-         * session.
-         * - Internally, Spring maps the WebSocket session ID to the username and routes
-         * messages accordingly.
-         * - By default username is the unique identifier for the user.
-         */
-        simpMessagingTemplate.convertAndSendToUser(
-                userPrincipal.getUsername(),
-                "/queue/cliptext",
-                messageToSend);
+        p2sDelivery.send(userPrincipal.getUsername(), messageToSend, headers);
     }
 
     @GetMapping("/captcha")
@@ -309,9 +310,32 @@ public class ClipCascadeController {
         });
     }
 
+    @GetMapping("/admin/default-password-status")
+    public ResponseEntity<?> defaultPasswordStatus(
+            @AuthenticationPrincipal UserPrincipal userPrincipal, HttpSession session) {
+        if (!userPrincipal.isAdmin()) {
+            return ResponseEntity.status(403).build();
+        }
+
+        boolean usingDefaultPassword = userService.usesDefaultAdminPassword(userPrincipal.getUsername());
+        boolean showPrompt = usingDefaultPassword
+                && session.getAttribute(ServerConstants.DEFAULT_PASSWORD_PROMPT_SHOWN) == null;
+        if (showPrompt) {
+            session.setAttribute(ServerConstants.DEFAULT_PASSWORD_PROMPT_SHOWN, true);
+        }
+        return ResponseEntity.ok().header("Cache-Control", "no-store")
+                .body(Map.of("usingDefaultPassword", usingDefaultPassword, "showPrompt", showPrompt));
+    }
+
     @GetMapping("/validate-session")
     public ResponseEntity<?> validateSession() {
         return ResponseEntityUtil.executeWithResponse(() -> "OK");
+    }
+
+    @GetMapping("/server-version")
+    public ResponseEntity<?> getServerVersion() {
+        return ResponseEntityUtil.executeWithResponse(
+                () -> Collections.singletonMap("version", ServerConstants.APP_VERSION));
     }
 
     @GetMapping("/admin/server-version")
@@ -320,8 +344,7 @@ public class ClipCascadeController {
 
         return ResponseEntityUtil.conditionalExecuteOrError(
                 userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.executeWithResponse(
-                        () -> Collections.singletonMap("version", ServerConstants.APP_VERSION)),
+                this::getServerVersion,
                 "Forbidden");
     }
 
@@ -331,26 +354,7 @@ public class ClipCascadeController {
 
         return ResponseEntityUtil.conditionalExecuteOrError(
                 userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.executeWithResponse(
-                        () -> {
-                            if (!clipCascadeProperties.isUpdateCheckEnabled()) {
-                                return Collections.singletonMap("server", ServerConstants.APP_VERSION);
-                            }
-
-                            try {
-                                // get latest version
-                                RestTemplate restTemplate = restTemplateWithTimeouts();
-                                String versionJson = restTemplate.getForObject(
-                                        ServerConstants.VERSION_URL,
-                                        String.class);
-
-                                // convert json string to map
-                                ObjectMapper objectMapper = new ObjectMapper();
-                                return objectMapper.readValue(versionJson, Map.class);
-                            } catch (Exception e) {
-                                throw new RuntimeException(e);
-                            }
-                        }),
+                this::getLatestServerVersion,
                 "Forbidden");
     }
 
@@ -361,6 +365,25 @@ public class ClipCascadeController {
         return new RestTemplate(requestFactory);
     }
 
+    @GetMapping("/latest-server-version")
+    public ResponseEntity<?> getLatestServerVersion() {
+        return ResponseEntityUtil.executeWithResponse(() -> {
+            if (!clipCascadeProperties.isUpdateCheckEnabled()) {
+                return Collections.singletonMap("server", ServerConstants.APP_VERSION);
+            }
+
+            try {
+                RestTemplate restTemplate = restTemplateWithTimeouts();
+                String versionJson = restTemplate.getForObject(
+                        ServerConstants.VERSION_URL, String.class);
+                ObjectMapper objectMapper = new ObjectMapper();
+                return objectMapper.readValue(versionJson, Map.class);
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+    }
+
     @GetMapping("/admin/websocket-stats")
     public ResponseEntity<?> getWebSocketStats(
             @AuthenticationPrincipal UserPrincipal userPrincipal) {
@@ -369,6 +392,17 @@ public class ClipCascadeController {
                 userPrincipal.isAdmin(),
                 () -> ResponseEntityUtil
                         .executeWithResponse(() -> webSocketStatsService.getWebSocketStats()),
+                "Forbidden");
+    }
+
+    @GetMapping("/admin/online-users")
+    public ResponseEntity<?> getOnlineUsers(
+            @AuthenticationPrincipal UserPrincipal userPrincipal) {
+
+        return ResponseEntityUtil.conditionalExecuteOrError(
+                userPrincipal.isAdmin(),
+                () -> ResponseEntityUtil
+                        .executeWithResponse(() -> onlineUsersService.getOnlineUsers()),
                 "Forbidden");
     }
 
@@ -398,6 +432,74 @@ public class ClipCascadeController {
                 userPrincipal.isAdmin(),
                 () -> ResponseEntityUtil.executeWithResponse(
                         () -> userInfoService.getAllUserDetails()),
+                "Forbidden");
+    }
+
+    @GetMapping("/admin/user-details/page")
+    public ResponseEntity<?> getUserDetailsPage(
+            @AuthenticationPrincipal UserPrincipal userPrincipal,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String direction,
+            @RequestParam(required = false) String search) {
+
+        return ResponseEntityUtil.conditionalExecuteOrError(
+                userPrincipal.isAdmin(),
+                () -> ResponseEntityUtil.executeWithResponse(
+                        () -> facadeUserService.getUserDetailsPage(
+                                page, size, sort, direction, search)),
+                "Forbidden");
+    }
+
+    @GetMapping("/admin/online-users/page")
+    public ResponseEntity<?> getOnlineUsersPage(
+            @AuthenticationPrincipal UserPrincipal userPrincipal,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String direction,
+            @RequestParam(required = false) String search) {
+
+        return ResponseEntityUtil.conditionalExecuteOrError(
+                userPrincipal.isAdmin(),
+                () -> ResponseEntityUtil.executeWithResponse(
+                        () -> onlineUsersService.getOnlineUsersPage(
+                                page, size, sort, direction, search)),
+                "Forbidden");
+    }
+
+    @GetMapping("/admin/bfa-snapshot/page")
+    public ResponseEntity<?> getBfaSnapshotPage(
+            @AuthenticationPrincipal UserPrincipal userPrincipal,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String direction,
+            @RequestParam(required = false) String search) {
+
+        return ResponseEntityUtil.conditionalExecuteOrError(
+                userPrincipal.isAdmin(),
+                () -> ResponseEntityUtil.executeWithResponse(
+                        () -> bruteForceProtectionService.getTrackerPage(
+                                page, size, sort, direction, search)),
+                "Forbidden");
+    }
+
+    @GetMapping("/admin/users/page")
+    public ResponseEntity<?> getUsersPage(
+            @AuthenticationPrincipal UserPrincipal userPrincipal,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = "10") int size,
+            @RequestParam(required = false) String sort,
+            @RequestParam(required = false) String direction,
+            @RequestParam(required = false) String search) {
+
+        return ResponseEntityUtil.conditionalExecuteOrError(
+                userPrincipal.isAdmin(),
+                () -> ResponseEntityUtil.executeWithResponse(
+                        () -> userService.getUsersPage(
+                                RoleConstants.USER, page, size, sort, direction, search)),
                 "Forbidden");
     }
 
@@ -489,16 +591,25 @@ public class ClipCascadeController {
                 "Forbidden");
     }
 
+    @DeleteMapping("/admin/logout-all-sessions")
+    public ResponseEntity<String> logoutAllUserSessions(
+            @AuthenticationPrincipal UserPrincipal userPrincipal) {
+        if (!userPrincipal.isAdmin()) {
+            return ResponseEntity.status(403).body("Forbidden");
+        }
+        return ResponseEntityUtil.executeWithResponse(sessionService::logoutAllUsers);
+    }
+
     @DeleteMapping("/admin/logout-user-session")
     public ResponseEntity<String> logoutUserSession(
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
-        return ResponseEntityUtil.conditionalExecuteOrError(
-                userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.executeWithResponse(
-                        () -> sessionService.logoutAllSessions(payload.get("username"))),
-                "Forbidden");
+        if (!userPrincipal.isAdmin()) {
+            return ResponseEntity.status(403).body("Forbidden");
+        }
+        return ResponseEntityUtil.executeWithResponse(
+                () -> sessionService.logoutAllSessions(payload.get("username")));
     }
 
     @DeleteMapping("/logout-session")

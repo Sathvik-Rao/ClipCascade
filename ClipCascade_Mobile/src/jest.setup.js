@@ -18,6 +18,39 @@ NativeModules.NativeBridgeModule = {
     })
   ),
   stopWorkManager: jest.fn(),
+  startWorkManager: jest.fn(),
+  setPasswordVisibility: jest.fn(),
+  readProtectedValue: jest.fn(async () => null),
+  copyTextToClipboard: jest.fn(async () => {}),
+  copyBase64ImageToClipboardUsingCache: jest.fn(async () => {}),
+  discardPendingShare: jest.fn(async () => {}),
+  takePendingShare: jest.fn(async () => null),
+  cancelClipboardReadsSync: jest.fn(),
+  resetIdleServiceStateSync: jest.fn(() => true),
+  getServiceRunIdSync: jest.fn(() => ''),
+  requestServiceRunStopSync: jest.fn(),
+  claimServiceRunSync: jest.fn(() => ''),
+  activateServiceRunSync: jest.fn(() => false),
+  isServiceRunCurrentSync: jest.fn(() => false),
+  setServiceRunValueSync: jest.fn(() => true),
+  releaseServiceRunSync: jest.fn(),
+  connectStompSocket: jest.fn(),
+  sendStompFrame: jest.fn(async () => {}),
+  sendStompBinaryChunk: jest.fn(async () => {}),
+  closeStompSocket: jest.fn(),
+};
+
+NativeModules.ServerTlsModule = {
+  configure: jest.fn(async () => {}),
+  importBundle: jest.fn(async () => ''),
+};
+
+NativeModules.ClipboardListener = {
+  startListening: jest.fn(),
+  stopListening: jest.fn(async () => {}),
+  captureNow: jest.fn(),
+  addListener: jest.fn(),
+  removeListeners: jest.fn(),
 };
 
 PermissionsAndroid.request = jest.fn(async () => 'granted');
@@ -39,9 +72,20 @@ jest.mock('@notifee/react-native', () => ({
     openPowerManagerSettings: jest.fn(),
     registerForegroundService: jest.fn(),
     stopForegroundService: jest.fn(),
+    getInitialNotification: jest.fn(async () => null),
+    getNotificationSettings: jest.fn(async () => ({authorizationStatus: 1})),
+    getChannel: jest.fn(async () => null),
+    onForegroundEvent: jest.fn(() => () => {}),
+    onBackgroundEvent: jest.fn(),
   },
   AndroidImportance: {
+    DEFAULT: 3,
     HIGH: 4,
+    LOW: 2,
+  },
+  EventType: {
+    PRESS: 1,
+    ACTION_PRESS: 2,
   },
 }));
 

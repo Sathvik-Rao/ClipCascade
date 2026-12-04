@@ -14,6 +14,7 @@ const SELECTORS = {
 
   // Header / Common
   updateLink: "#update-link",
+  serverVersion: "#server-version",
   advanceLink: "#advance-link",
   changeUsernameLink: "#change-username-link",
   changePasswordLink: "#change-password-link",
@@ -26,7 +27,11 @@ const SELECTORS = {
   // Admin Section
   adminSection: "#admin-section",
   loadUsersBtn: "#load-users-btn",
+  revokeAllSessionsBtn: "#revoke-all-sessions-btn",
   usersTableBody: "#users-tbody",
+  usersTable: "#users-table",
+  adminUsersSearch: "#admin-users-search",
+  adminUsersPager: "#admin-users-pager",
   openAddUserModalBtn: "#open-add-user-modal-btn",
 
   // Modals: Add User
@@ -56,10 +61,12 @@ const SELECTORS = {
 
 const ENDPOINTS = {
   whoami: "/whoami",
+  defaultPasswordStatus: "/admin/default-password-status",
   logout: "/logout",
   logoutAllDevices: "/logout-session",
   csrfToken: "/csrf-token",
   adminUsers: "/admin/users",
+  adminUsersPage: "/admin/users/page",
   adminRegisterUser: "/admin/register-user",
   adminDeleteUser: "/admin/delete-user",
   adminToggleUserStatus: "/admin/toggle-user-status",
@@ -70,8 +77,9 @@ const ENDPOINTS = {
   websocketSend: "/app/cliptext",
   websocketReceive: "/user/queue/cliptext",
   adminLogoutUserSession: "/admin/logout-user-session",
-  serverVersion: "/admin/server-version",
-  latestServerVersion: "/admin/latest-server-version",
+  adminLogoutAllSessions: "/admin/logout-all-sessions",
+  serverVersion: "/server-version",
+  latestServerVersion: "/latest-server-version",
   serverMode: "/server-mode",
   stunUrl: "/stun-url",
   donationStatus: "/donation-status",
@@ -84,24 +92,74 @@ let CURRENT_MODE = "P2S";
 
 // STOMP references for P2S
 let stompClient = null;
+let clipboardSendGeneration = 0;
 
 // P2P references
 let p2pSignalingWebSocket = null;
 let myPeerId = null;
 let peerConnections = {}; // key = peerId, value = RTCPeerConnection
 let dataChannels = {}; // key = peerId, value = RTCDataChannel
+const peerReceiveLimits = new Map();
+// The web client monitors raw messages and has no local receive limit.
+const P2P_MONITOR_CAPABILITIES = JSON.stringify({
+  _cc_keepalive: true,
+  capabilities: { version: 1, transferFormats: ["ccb1"], receiveLimitBytes: null },
+});
 let heartbeatIntervalId = null; // for 20s keep-alive on P2P
 let stunConfig = { iceServers: [] }; // will be loaded from /stun-url
+const P2P_CONNECTION_TIMEOUT_MS = 90000;
+let roomPeers = new Set();
+let pendingPeerList = null;
+const peerConnectionDeadlines = new Map();
+const peerRetryTimers = new Map();
+const peerRetryAttempts = new Map();
+const peerOperations = new Map();
+const pendingPeerIce = new WeakMap();
 
 // Common
+let monitoringRequested = false;
+let monitoringGeneration = 0;
+let reconnectTimer = null;
+let connectionTimer = null;
+let reconnectAttempts = 0;
+
 let CSRF_TOKEN = null;
 let MAX_MESSAGE_SIZE = null; // in MiB
 let CSRF_HEADER_NAME = "X-CSRF-TOKEN";
+
+function compareReleaseVersions(latest, installed) {
+  const parse = (value) => {
+    if (typeof value !== "string" || !/^[0-9]+\.[0-9]+\.[0-9]+$/.test(value.trim())) {
+      throw new Error("Invalid release version");
+    }
+    const parts = value.trim().split(".").map(Number);
+    if (!parts.every(Number.isSafeInteger)) {
+      throw new Error("Invalid release version");
+    }
+    return parts;
+  };
+  const remote = parse(latest);
+  const current = parse(installed);
+  for (let i = 0; i < remote.length; i++) {
+    if (remote[i] !== current[i]) {
+      return remote[i] > current[i] ? 1 : -1;
+    }
+  }
+  return 0;
+}
 
 /* -----------------------------------------
          ============  ON DOCUMENT READY  =========
          ----------------------------------------- */
 $(function () {
+  // Keep navigation usable before the account requests have completed.
+  const navigationToggle = document.getElementById("navigation-toggle");
+  navigationToggle.addEventListener("click", () => {
+    const expanded = navigationToggle.getAttribute("aria-expanded") !== "true";
+    navigationToggle.setAttribute("aria-expanded", String(expanded));
+    document.getElementById("account-navigation").classList.toggle("is-open", expanded);
+  });
+
   // Prevent form submissions from reloading the page
   $("form").on("submit", (e) => e.preventDefault());
 
@@ -126,26 +184,34 @@ $(function () {
         showSection(SELECTORS.advanceLink);
         showSection(SELECTORS.changeUsernameLink);
         showSection(SELECTORS.adminSection);
-
-        // check for server updates
-        fetchServerVersion()
-          .then((serverVersion) => {
-            fetchLatestServerVersion()
-              .then((latestServerVersion) => {
-                if (serverVersion.version !== latestServerVersion.server) {
-                  $(SELECTORS.updateLink).text(
-                    `🔄 Update (${serverVersion.version} ➞ ${latestServerVersion.server})`
-                  );
-                  showSection(SELECTORS.updateLink);
-                }
-              })
-              .catch(() => {});
-          })
-          .catch(() => {});
+        initAdvancedNavigation();
       }
+
+      // Show the read-only server version to every signed-in user.
+      fetchServerVersion()
+        .then((serverVersion) => {
+          $(SELECTORS.serverVersion).text(`Version v${serverVersion.version}`);
+          fetchLatestServerVersion()
+            .then((latestServerVersion) => {
+              const comparison = compareReleaseVersions(latestServerVersion.server, serverVersion.version);
+              if (comparison === 0) {
+                $(SELECTORS.serverVersion).text(`Version v${serverVersion.version} (latest)`);
+              } else if (comparison > 0 && userData.role === "ADMIN") {
+                $(SELECTORS.updateLink).text(
+                  `🔄 Update (${serverVersion.version} ➞ ${latestServerVersion.server})`
+                );
+                showSection(SELECTORS.updateLink);
+              }
+            })
+            .catch(() => {});
+        })
+        .catch(() => {});
 
       // Initialize event handlers
       initEventHandlers();
+      if (userData.role === "ADMIN") {
+        showDefaultPasswordWarning();
+      }
 
       // Auto-populate the default WebSocket/Signaling URL
       autoPopulateWebSocketURL();
@@ -178,8 +244,17 @@ function initEventHandlers() {
   $(SELECTORS.logoutLink).click(onLogoutClick);
   $(SELECTORS.logoutAllDevicesLink).click(onLogoutAllDevicesClick);
 
+  const defaultPasswordDialog = document.getElementById("default-password-dialog");
+  $("#default-password-warning-change").click(onChangePasswordClick);
+  $("#default-password-change").click(() => {
+    defaultPasswordDialog.close();
+    onChangePasswordClick();
+  });
+  $("#default-password-later").click(() => defaultPasswordDialog.close());
+
   // Admin Section
   $(SELECTORS.loadUsersBtn).click(loadAllUsers);
+  $(SELECTORS.revokeAllSessionsBtn).click(revokeAllUserSessions);
   $(SELECTORS.openAddUserModalBtn).click(() =>
     showModal(SELECTORS.addUserModal)
   );
@@ -201,12 +276,110 @@ function initEventHandlers() {
                 ==========  MODE DECISION  =========
                 ----------------------------------------- */
 function onConnectClick() {
-  $(SELECTORS.statusMessage).hide();
-  if (CURRENT_MODE === "P2S") {
-    connectStomp();
-  } else {
-    connectP2P();
+  if (monitoringRequested) return;
+  monitoringRequested = true;
+  reconnectAttempts = 0;
+  const generation = ++monitoringGeneration;
+  updateMonitoringControls(false);
+  showStatusMessage("Connecting to monitoring…", "info");
+  connectMonitoring(generation);
+}
+
+async function connectMonitoring(generation) {
+  try {
+    // A failed WebSocket handshake does not expose HTTP authentication status.
+    // Probe the session before each attempt so expired logins stop retrying.
+    const user = await $.ajax({ url: ENDPOINTS.whoami, dataType: "json", cache: false });
+    if (!monitoringRequested || generation !== monitoringGeneration) return;
+    if (!user || typeof user.username !== "string") {
+      monitoringSessionExpired();
+      return;
+    }
+    if (!(await refreshMonitoringSettings(generation))) return;
+    if (CURRENT_MODE === "P2S") connectStomp(generation);
+    else await connectP2P(generation);
+  } catch (error) {
+    if (!monitoringRequested || generation !== monitoringGeneration) return;
+    if (error.status === 401 || error.status === 403 || error.status === 200) {
+      // Redirects to the HTML login page produce a JSON parse error with HTTP 200.
+      monitoringSessionExpired();
+    } else {
+      scheduleMonitoringReconnect(generation);
+    }
   }
+}
+
+async function refreshMonitoringSettings(generation) {
+  const current = () => monitoringRequested && generation === monitoringGeneration;
+  const request = (url) => $.ajax({ url, dataType: "json", cache: false, timeout: 10000 });
+  let mode;
+  try {
+    const data = await request(ENDPOINTS.serverMode);
+    mode = data && data.mode;
+  } catch (error) {
+    // Older servers may not expose discovery. Keep the page's existing mode
+    // only for a missing endpoint, not for outages or expired sessions.
+    if (error.status !== 404) throw error;
+    mode = CURRENT_MODE;
+  }
+  if (!current()) return false;
+  if (mode !== "P2P" && mode !== "P2S") throw new Error("Unsupported server mode");
+
+  let maxSize = "∞";
+  let iceServers = [];
+  if (mode === "P2P") {
+    const data = await request(ENDPOINTS.stunUrl);
+    if (!data || typeof data.url !== "string") throw new Error("Invalid server STUN URL");
+    if (data.url) iceServers = [{ urls: data.url }];
+  } else {
+    const data = await request(ENDPOINTS.maxMessageSize);
+    if (!data || typeof data.maxmessagesize !== "number" ||
+        !Number.isFinite(data.maxmessagesize) || data.maxmessagesize < 0) {
+      throw new Error("Invalid server message size limit");
+    }
+    maxSize = data.maxmessagesize;
+  }
+  if (!current()) return false;
+
+  // Commit a complete configuration together. Detach old callbacks and peers
+  // before starting the newly selected transport.
+  disconnectStomp();
+  disconnectP2P();
+  clearTimeout(connectionTimer);
+  connectionTimer = null;
+  const changed = mode !== CURRENT_MODE;
+  CURRENT_MODE = mode;
+  MAX_MESSAGE_SIZE = maxSize;
+  stunConfig = { iceServers };
+  if (changed) autoPopulateWebSocketURL();
+  $(SELECTORS.maxMessageSize).text(
+    `Max Message Size: ${maxSize}${mode === "P2S" ? " MiB" : ""}`
+  );
+  return true;
+}
+
+function updateMonitoringControls(connected) {
+  $(SELECTORS.connectBtn).prop("disabled", monitoringRequested);
+  $(SELECTORS.disconnectBtn).prop("disabled", !monitoringRequested);
+  $(SELECTORS.sendBtn).prop("disabled", !connected);
+  if (connected) $(SELECTORS.conversationTable).show();
+}
+
+function scheduleMonitoringReconnect(generation) {
+  if (!monitoringRequested || generation !== monitoringGeneration || reconnectTimer !== null) return;
+  updateMonitoringControls(false);
+  const delay = Math.min(1000 * 2 ** Math.min(reconnectAttempts++, 5), 30000);
+  showStatusMessage(`Connection lost. Retrying in ${delay / 1000} seconds…`, "warning");
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectMonitoring(generation);
+  }, delay);
+}
+
+function monitoringSessionExpired() {
+  onDisconnectClick();
+  showStatusMessage("Your session expired or was revoked. Please log in again.", "warning");
+  window.location.href = "/login?expired";
 }
 
 function onSendClick() {
@@ -215,9 +388,9 @@ function onSendClick() {
 
   // Send to STOMP or P2P
   if (CURRENT_MODE === "P2S") {
-    sendTextToServerStomp(textVal);
+    sendTextToServerStomp(textVal).catch(error => showStatusMessage(`Send failed: ${error.message}`, "danger"));
   } else {
-    sendTextToPeers(textVal);
+    sendTextToPeers(textVal).catch(error => showStatusMessage(`Send failed: ${error.message}`, "danger"));
   }
 
   // Log *locally* in the monitoring
@@ -225,11 +398,17 @@ function onSendClick() {
 }
 
 function onDisconnectClick() {
-  if (CURRENT_MODE === "P2S") {
-    disconnectStomp();
-  } else {
-    disconnectP2P();
-  }
+  monitoringRequested = false;
+  ++monitoringGeneration;
+  clearTimeout(reconnectTimer);
+  clearTimeout(connectionTimer);
+  reconnectTimer = connectionTimer = null;
+  disconnectStomp();
+  disconnectP2P();
+  updateMonitoringControls(false);
+  $(SELECTORS.conversationTable).hide();
+  $(SELECTORS.conversationBody).empty();
+  showStatusMessage("Monitoring disconnected.", "warning");
 }
 
 /* -----------------------------------------
@@ -284,16 +463,44 @@ function base64EncodeUnicode(str) {
   }
   return btoa(binary);
 }
-function downloadFile(filename, base64Content) {
-  const blob = new Blob([atob(base64Content)], { type: "text/plain" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+async function downloadFile(filename, base64Content, button) {
+  if (button && button.disabled) return;
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Preparing…";
+  }
+  const status = button ? button.closest("td").querySelector(".download-status") : null;
+  const report = (message) => {
+    if (status) status.textContent = message;
+    else showStatusMessage(message, "info");
+  };
+  report("Preparing download…");
+  let url;
+  let a;
+  try {
+    // Let the browser paint the pending state before decoding the payload.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const bytes = Uint8Array.from(atob(base64Content), (char) => char.charCodeAt(0));
+    const blob = new Blob([bytes], { type: "text/plain;charset=utf-8" });
+    url = URL.createObjectURL(blob);
+    a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    report(`Download started: ${filename}. Check your browser's downloads for progress.`);
+  } catch (error) {
+    console.error("Failed to start download:", error);
+    report("Download failed to start. Please try again.");
+  } finally {
+    if (a) a.remove();
+    // Allow the browser time to consume the object URL.
+    if (url) setTimeout(() => URL.revokeObjectURL(url), 60000);
+    if (button) {
+      button.disabled = false;
+      button.textContent = "Download";
+    }
+  }
 }
 function copyToClipboard(text) {
   navigator.clipboard
@@ -456,25 +663,6 @@ function fetchServerMode() {
     });
   });
 }
-function fetchStunUrl() {
-  return new Promise((resolve, reject) => {
-    $.ajax({
-      url: ENDPOINTS.stunUrl,
-      method: "GET",
-      success: (data) => {
-        if (data && data.url) {
-          stunConfig = { iceServers: [{ urls: data.url }] };
-        }
-        resolve();
-      },
-      error: (err) => {
-        console.error("Failed to fetch STUN url:", err);
-        resolve();
-      },
-    });
-  });
-}
-
 function fetchDonationStatus() {
   return new Promise((resolve, reject) => {
     $.ajax({
@@ -494,149 +682,186 @@ function fetchDonationStatus() {
 /* -----------------------------------------
                ==========  STOMP (P2S)  ==========
                ----------------------------------------- */
-function connectStomp() {
-  const brokerURL = $(SELECTORS.brokerUrlInput).val();
-  stompClient = new StompJs.Client({
-    brokerURL,
+function connectStomp(generation) {
+  const client = new StompJs.Client({
+    brokerURL: $(SELECTORS.brokerUrlInput).val(),
+    connectHeaders: {
+      "x-clipcascade-recipient-updates": "1",
+      "x-clipcascade-binary": "ccb1",
+      "x-clipcascade-receive-limit": "unlimited",
+      "x-clipcascade-no-self-echo": "true", // Sent text is already logged locally.
+    },
     heartbeatIncoming: 20000,
     heartbeatOutgoing: 0,
+    connectionTimeout: 15000,
+    reconnectDelay: 0, // Both modes use the authenticated retry loop above.
   });
-
-  stompClient.onConnect = (frame) => {
-    setStompConnected(true);
+  client._ccRecipients = new ClipCascadeRelay.RelayRecipients();
+  stompClient = client;
+  const current = () => monitoringRequested && generation === monitoringGeneration && stompClient === client;
+  client.onConnect = () => {
+    if (!current()) return;
+    reconnectAttempts = 0;
+    updateMonitoringControls(true);
     showStatusMessage("Connected to WebSocket server (P2S).", "success");
-    console.log("Connected (P2S): " + frame);
-
-    // Subscribe to personal queue
-    stompClient.subscribe(ENDPOINTS.websocketReceive, (res) => {
-      displayIncomingMessage(JSON.parse(res.body));
+    client.subscribe(ENDPOINTS.websocketReceive, (res) => {
+      if (!current()) return;
+      const binary = res.headers["content-type"]?.split(";")[0] === ClipCascadeBinary.CONTENT_TYPE;
+      if (binary) {
+        displayBinaryMessage(ClipCascadeBinary.decodeFrame(res.binaryBody)).catch(error => console.warn("Invalid binary clipboard", error));
+      } else {
+        const message = JSON.parse(res.body);
+        if (!client._ccRecipients.accept(message)) displayIncomingMessage(message);
+      }
     });
   };
-
-  stompClient.onWebSocketError = (error) => {
+  client.onWebSocketClose = () => {
+    if (!current()) return;
+    client._ccRecipients.reset();
+    stompClient = null;
+    client.deactivate();
+    scheduleMonitoringReconnect(generation);
+  };
+  client.onWebSocketError = (error) => {
+    if (current()) showStatusMessage("WebSocket connection failed. Waiting to retry…", "warning");
     console.error("WebSocket error:", error);
-    showStatusMessage("WebSocket error. Check console for details.", "danger");
   };
-
-  stompClient.onStompError = (frame) => {
-    console.error("STOMP error:", frame.headers["message"]);
-    console.error("Details:", frame.body);
-    showStatusMessage("STOMP error. Check console for details.", "danger");
+  client.onStompError = () => {
+    if (!current()) return;
+    stompClient = null;
+    client.deactivate();
+    scheduleMonitoringReconnect(generation);
   };
-
-  stompClient.activate();
+  client.activate();
 }
 
 function disconnectStomp() {
-  if (stompClient) {
-    stompClient.deactivate();
-    setStompConnected(false);
-    showStatusMessage("Disconnected from WebSocket server (P2S).", "warning");
-    console.log("Disconnected (P2S)");
-  }
+  clipboardSendGeneration++;
+  const client = stompClient;
+  stompClient = null;
+  if (client) { client._ccRecipients.reset(); client.deactivate(); }
 }
 
-function sendTextToServerStomp(textVal) {
-  if (!stompClient || !stompClient.connected) return;
-  stompClient.publish({
+async function binaryRelayRecipients(client) {
+  const cached = client._ccRecipients.get();
+  if (cached) return cached;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const response = await fetch('/clipbinary/recipients', {credentials: 'same-origin', cache: 'no-store', signal: controller.signal});
+    const fallback = response.ok ? ClipCascadeBinary.recipients(await response.json()) : null;
+    return client._ccRecipients.get() || fallback;
+  } catch (_) { return null; }
+  finally { clearTimeout(timer); }
+}
+
+async function sendTextToServerStomp(textVal) {
+  const generation = ++clipboardSendGeneration;
+  const client = stompClient;
+  if (!client?.connected) return;
+  const message = textClipboardMessage(textVal);
+  const plan = await binaryRelayRecipients(client);
+  if (generation !== clipboardSendGeneration || client !== stompClient || !client.connected) return;
+  if (plan?.binary.length) {
+    const raw = await ClipCascadeBinary.encodeContent(textVal, 'text');
+    if (generation !== clipboardSendGeneration || client !== stompClient || !client.connected) return;
+    client.publish({destination: '/app/clipbinary',
+      headers: {'content-type': ClipCascadeBinary.CONTENT_TYPE, 'x-clipcascade-recipients': plan.binary.join(',')},
+      binaryBody: ClipCascadeBinary.encodeFrame(raw, 'text', message.metadata)});
+  }
+  if (!plan || plan.legacy.length) client.publish({
     destination: ENDPOINTS.websocketSend,
-    body: JSON.stringify({ payload: textVal, type: "text" }),
+    headers: plan ? {'x-clipcascade-recipients': plan.legacy.join(',')} : {},
+    body: JSON.stringify(message),
   });
 }
 
-function setStompConnected(connected) {
-  $(SELECTORS.connectBtn).prop("disabled", connected);
-  $(SELECTORS.disconnectBtn).prop("disabled", !connected);
-  $(SELECTORS.conversationTable).toggle(connected);
-  if (!connected) {
-    $(SELECTORS.conversationBody).empty();
-  }
+async function displayBinaryMessage(message) {
+  let payload;
+  if (message.metadata?.isFragmented === true) {
+    // Log each wire fragment immediately; monitoring does not reassemble transfers.
+    payload = JSON.stringify({format: 'ccb1', encrypted: message.encrypted,
+      encoding: 'base64', data: ClipCascadeBinary.toBase64(message.payload)});
+  } else if (message.encrypted) {
+    const raw = message.payload;
+    const n = raw[0];
+    if (!Number.isInteger(n) || n < 8 || n > 32 || raw.length < 1 + n + 16) throw new Error('Invalid encrypted binary payload');
+    // The web monitor has no encryption key. Preserve its encrypted-envelope view.
+    payload = JSON.stringify({format: 'ccb1', nonce: ClipCascadeBinary.toBase64(raw.subarray(1, 1 + n)),
+      tag: ClipCascadeBinary.toBase64(raw.subarray(1 + n, 1 + n + 16)),
+      ciphertext: ClipCascadeBinary.toBase64(raw.subarray(1 + n + 16))});
+  } else payload = await ClipCascadeBinary.decodeContent(message.payload, message.type);
+  displayIncomingMessage({payload, type: message.type, metadata: message.metadata});
 }
 
 /* -----------------------------------------
                ==========  P2P WEBRTC  ==========
                ----------------------------------------- */
-function connectP2P() {
+async function connectP2P(generation) {
   const signalingUrl = $(SELECTORS.brokerUrlInput).val();
-  if (!signalingUrl) {
-    showStatusMessage("Signaling URL is required for P2P mode.", "danger");
-    return;
-  }
-
-  // first fetch STUN url (async), then connect
-  fetchStunUrl().then(() => {
-    // WebSocket for signaling
-    p2pSignalingWebSocket = new WebSocket(signalingUrl);
-
-    p2pSignalingWebSocket.onopen = () => {
-      setP2PConnected(true);
-      showStatusMessage("Connected to Signaling server (P2P).", "success");
-      // Start heartbeat(stay alive) every 20 seconds
-      /*
-       * heartbeatIntervalId = setInterval(() => {
-       * if (
-       * p2pSignalingWebSocket &&
-       * p2pSignalingWebSocket.readyState === WebSocket.OPEN
-       * ) {
-       * p2pSignalingWebSocket.send("\n");
-       * }
-       * }, 20000);
-       */
-    };
-
-    p2pSignalingWebSocket.onmessage = (evt) => {
-      const data = JSON.parse(evt.data);
-      handleSignalingMessage(data);
-    };
-
-    p2pSignalingWebSocket.onclose = () => {
-      console.log("Signaling WebSocket closed (P2P).");
-      showStatusMessage("Disconnected from Signaling server (P2P).", "warning");
-    };
-
-    p2pSignalingWebSocket.onerror = (err) => {
-      console.error("Signaling WebSocket error:", err);
-      showStatusMessage("Signaling error (P2P). Check console.", "danger");
-    };
-  });
+  if (!monitoringRequested || generation !== monitoringGeneration) return;
+  const socket = new WebSocket(signalingUrl);
+  p2pSignalingWebSocket = socket;
+  const current = () => monitoringRequested && generation === monitoringGeneration && p2pSignalingWebSocket === socket;
+  connectionTimer = setTimeout(() => {
+    if (current()) socket.close();
+  }, 15000);
+  socket.onopen = () => {
+    if (!current()) return;
+    clearTimeout(connectionTimer);
+    connectionTimer = null;
+    reconnectAttempts = 0;
+    updateMonitoringControls(true);
+    showStatusMessage("Connected to Signaling server (P2P).", "success");
+  };
+  socket.onmessage = (evt) => {
+    if (current()) handleSignalingMessage(JSON.parse(evt.data));
+  };
+  socket.onclose = () => {
+    if (!current()) return;
+    clearTimeout(connectionTimer);
+    connectionTimer = null;
+    p2pSignalingWebSocket = null;
+    closePeerConnections();
+    scheduleMonitoringReconnect(generation);
+  };
+  socket.onerror = () => {
+    if (current()) socket.close();
+  };
 }
 
-function disconnectP2P() {
-  if (p2pSignalingWebSocket) {
-    p2pSignalingWebSocket.close();
-    p2pSignalingWebSocket = null;
-  }
-  if (heartbeatIntervalId) {
-    clearInterval(heartbeatIntervalId);
-    heartbeatIntervalId = null;
-  }
-  for (const peerId in peerConnections) {
-    peerConnections[peerId].close();
-  }
+function closePeerConnections() {
+  if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+  heartbeatIntervalId = null;
+  peerReceiveLimits.clear();
+  roomPeers.clear();
+  pendingPeerList = null;
+  for (const peerId in peerConnections) disposePeerConnection(peerId);
+  peerOperations.clear();
+  peerRetryAttempts.clear();
   peerConnections = {};
   dataChannels = {};
   myPeerId = null;
-
-  // Only on explicit user disconnect do we hide/clear the conversation:
-  setP2PConnected(false);
-  showStatusMessage("Disconnected from P2P mesh.", "warning");
 }
 
-function setP2PConnected(connected) {
-  $(SELECTORS.connectBtn).prop("disabled", connected);
-  $(SELECTORS.disconnectBtn).prop("disabled", !connected);
-  $(SELECTORS.conversationTable).toggle(connected);
-  if (!connected) {
-    $(SELECTORS.conversationBody).empty();
-  }
+function disconnectP2P() {
+  clipboardSendGeneration++;
+  const socket = p2pSignalingWebSocket;
+  p2pSignalingWebSocket = null;
+  if (socket) socket.close();
+  if (heartbeatIntervalId) clearInterval(heartbeatIntervalId);
+  heartbeatIntervalId = null;
+  closePeerConnections();
 }
 
 function handleSignalingMessage(msg) {
   const type = msg.type || "";
   switch (type) {
     case "ASSIGNED_ID":
+      if (myPeerId && myPeerId !== msg.peerId) closePeerConnections();
       myPeerId = msg.peerId;
       console.log("Assigned myPeerId:", myPeerId);
+      if (pendingPeerList !== null) handlePeerListUpdate(pendingPeerList);
       break;
     case "PEER_LIST":
       handlePeerListUpdate(msg.peers || []);
@@ -658,6 +883,12 @@ function handleSignalingMessage(msg) {
 
 // Tie-break logic: Only create an offer if myPeerId < peerId
 function handlePeerListUpdate(peers) {
+  roomPeers = new Set(peers);
+  if (!myPeerId) {
+    pendingPeerList = peers;
+    return;
+  }
+  pendingPeerList = null;
   peers.forEach((peerId) => {
     if (peerId === myPeerId) return; // Ignore self
     if (!peerConnections[peerId]) {
@@ -669,11 +900,65 @@ function handlePeerListUpdate(peers) {
   // If any leftover peers are gone from the list, close them
   for (const pid in peerConnections) {
     if (!peers.includes(pid)) {
-      peerConnections[pid].close();
-      delete peerConnections[pid];
-      delete dataChannels[pid];
+      disposePeerConnection(pid);
+      peerRetryAttempts.delete(pid);
+      peerOperations.delete(pid);
     }
   }
+}
+
+function cancelPeerConnectionDeadline(peerId) {
+  clearTimeout(peerConnectionDeadlines.get(peerId));
+  peerConnectionDeadlines.delete(peerId);
+}
+
+function disposePeerConnection(peerId) {
+  peerReceiveLimits.delete(peerId);
+  cancelPeerConnectionDeadline(peerId);
+  clearTimeout(peerRetryTimers.get(peerId));
+  peerRetryTimers.delete(peerId);
+  const pc = peerConnections[peerId];
+  const channel = dataChannels[peerId];
+  delete peerConnections[peerId];
+  delete dataChannels[peerId];
+  if (channel) {
+    channel.onopen = channel.onclose = channel.onmessage = null;
+    channel.close();
+  }
+  if (pc) {
+    pc.onicecandidate = pc.ondatachannel = pc.onconnectionstatechange = null;
+    pc.close();
+  }
+}
+
+function recoverPeerTransport(peerId, pc) {
+  const current = () => monitoringRequested && myPeerId && roomPeers.has(peerId) &&
+    peerConnections[peerId] === pc;
+  if (!current() || dataChannels[peerId]?.readyState === "open" || peerRetryTimers.has(peerId)) return;
+  const attempt = peerRetryAttempts.get(peerId) || 0;
+  const delay = Math.min(2 ** Math.min(attempt, 5), 30) * 1000;
+  console.warn("P2P: scheduling peer recovery", peerId, pc.connectionState, delay);
+  peerRetryTimers.set(peerId, setTimeout(() => {
+    if (!current()) return;
+    peerRetryTimers.delete(peerId);
+    if (dataChannels[peerId]?.readyState === "open") return;
+    peerRetryAttempts.set(peerId, Math.min(attempt + 1, 5));
+    disposePeerConnection(peerId);
+    createPeerConnection(peerId, myPeerId < peerId);
+  }, delay));
+}
+
+function runPeerOperation(peerId, operation) {
+  const next = (peerOperations.get(peerId) || Promise.resolve())
+    .then(operation).catch(error => console.error("P2P operation failed", peerId, error));
+  peerOperations.set(peerId, next);
+  return next;
+}
+
+async function flushPendingPeerIce(pc) {
+  const candidates = pendingPeerIce.get(pc) || [];
+  pendingPeerIce.delete(pc);
+  for (const candidate of candidates) await pc.addIceCandidate(candidate);
 }
 
 function createPeerConnection(peerId, initiator) {
@@ -684,7 +969,7 @@ function createPeerConnection(peerId, initiator) {
   peerConnections[peerId] = pc;
 
   pc.onicecandidate = (event) => {
-    if (event.candidate) {
+    if (peerConnections[peerId] === pc && event.candidate) {
       sendSignalingMessage({
         type: "ICE_CANDIDATE",
         fromPeerId: myPeerId,
@@ -696,8 +981,27 @@ function createPeerConnection(peerId, initiator) {
 
   pc.ondatachannel = (event) => {
     const channel = event.channel;
+    if (peerConnections[peerId] !== pc) {
+      channel.close();
+      return;
+    }
     setupDataChannel(peerId, channel);
   };
+
+  pc.onconnectionstatechange = () => {
+    if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+      recoverPeerTransport(peerId, pc);
+    }
+  };
+  cancelPeerConnectionDeadline(peerId);
+  peerConnectionDeadlines.set(peerId, setTimeout(() => {
+    if (peerConnections[peerId] !== pc) return;
+    peerConnectionDeadlines.delete(peerId);
+    if (dataChannels[peerId]?.readyState === "open") return;
+    console.warn("P2P: data channel did not open within 90s", peerId,
+      pc.connectionState, pc.iceConnectionState, pc.signalingState);
+    recoverPeerTransport(peerId, pc);
+  }, P2P_CONNECTION_TIMEOUT_MS));
 
   // If we are the initiator, create data channel + send offer
   if (initiator) {
@@ -705,8 +1009,11 @@ function createPeerConnection(peerId, initiator) {
     setupDataChannel(peerId, channel);
 
     pc.createOffer()
-      .then((offer) => pc.setLocalDescription(offer))
+      .then((offer) => {
+        if (peerConnections[peerId] === pc) return pc.setLocalDescription(offer);
+      })
       .then(() => {
+        if (peerConnections[peerId] !== pc) return;
         sendSignalingMessage({
           type: "OFFER",
           fromPeerId: myPeerId,
@@ -721,73 +1028,136 @@ function createPeerConnection(peerId, initiator) {
 }
 
 function setupDataChannel(peerId, channel) {
+  if (dataChannels[peerId] !== channel) peerReceiveLimits.delete(peerId);
   dataChannels[peerId] = channel;
+  channel.binaryType = "arraybuffer";
   channel.onopen = () => {
+    if (dataChannels[peerId] !== channel) return;
+    cancelPeerConnectionDeadline(peerId);
+    clearTimeout(peerRetryTimers.get(peerId));
+    peerRetryTimers.delete(peerId);
+    peerRetryAttempts.delete(peerId);
+    try {
+      channel.send(P2P_MONITOR_CAPABILITIES);
+    } catch (error) {
+      console.warn("Could not send monitor capabilities:", error);
+    }
+    if (heartbeatIntervalId === null) {
+      heartbeatIntervalId = setInterval(() => {
+        for (const currentChannel of Object.values(dataChannels)) {
+          if (currentChannel.readyState !== "open") continue;
+          try {
+            currentChannel.send(P2P_MONITOR_CAPABILITIES);
+          } catch (error) {
+            console.warn("Could not send monitor capabilities:", error);
+          }
+        }
+      }, 20000);
+    }
     console.log("Data channel open with peer:", peerId);
   };
   channel.onclose = () => {
+    if (dataChannels[peerId] !== channel) return;
+    peerReceiveLimits.delete(peerId);
     console.log("Data channel closed with peer:", peerId);
+    recoverPeerTransport(peerId, peerConnections[peerId]);
   };
   channel.onmessage = (event) => {
+    if (dataChannels[peerId] !== channel) return;
     let msgObj;
     try {
+      if (typeof event.data !== 'string') {
+        displayBinaryMessage(ClipCascadeBinary.decodeFrame(event.data))
+          .catch(error => console.warn('Invalid binary clipboard', error));
+        return;
+      }
       msgObj = JSON.parse(event.data);
     } catch (e) {
-      console.warn("Received non-JSON or invalid data from peer:", event.data);
+      console.warn("Received invalid data from peer:", e);
+      return;
+    }
+    if (msgObj && msgObj._cc_keepalive === true) {
+      const capabilities = msgObj.capabilities;
+      channel._ccBinary = capabilities?.version === 1 && Array.isArray(capabilities.transferFormats)
+        && capabilities.transferFormats.includes("ccb1");
+      if (capabilities?.version === 1 &&
+          Object.prototype.hasOwnProperty.call(capabilities, "receiveLimitBytes")) {
+        const limit = capabilities.receiveLimitBytes;
+        if (limit === null || (Number.isSafeInteger(limit) && limit >= 0)) {
+          peerReceiveLimits.set(peerId, limit);
+        }
+      }
       return;
     }
     displayIncomingMessage(msgObj);
   };
+  if (channel.readyState === "open") channel.onopen();
 }
 
 function handleOffer(msg) {
   const fromPeerId = msg.fromPeerId;
-  if (!peerConnections[fromPeerId]) {
-    createPeerConnection(fromPeerId, false);
-  }
-  const pc = peerConnections[fromPeerId];
-  pc.setRemoteDescription(new RTCSessionDescription(msg.offer))
-    .then(() => pc.createAnswer())
-    .then((answer) => pc.setLocalDescription(answer))
-    .then(() => {
+  return runPeerOperation(fromPeerId, async () => {
+    if (!monitoringRequested || !roomPeers.has(fromPeerId)) return;
+    let pc = peerConnections[fromPeerId];
+    // A recovery offer describes a fresh transport, not renegotiation of the old one.
+    if (pc && !(pc.signalingState === "stable" &&
+        !pc.remoteDescription && pc.connectionState === "new")) {
+      disposePeerConnection(fromPeerId);
+      pc = null;
+    }
+    if (!pc) {
+      createPeerConnection(fromPeerId, false);
+      pc = peerConnections[fromPeerId];
+    }
+    await pc.setRemoteDescription(new RTCSessionDescription(msg.offer));
+    if (peerConnections[fromPeerId] !== pc) return;
+    await flushPendingPeerIce(pc);
+    if (peerConnections[fromPeerId] !== pc) return;
+    const answer = await pc.createAnswer();
+    if (peerConnections[fromPeerId] !== pc) return;
+    await pc.setLocalDescription(answer);
+    if (peerConnections[fromPeerId] === pc) {
       sendSignalingMessage({
         type: "ANSWER",
         fromPeerId: myPeerId,
         toPeerId: fromPeerId,
         answer: pc.localDescription,
       });
-    })
-    .catch((err) => {
-      console.error("Failed to handleOffer:", err);
-    });
+    }
+  });
 }
 
 function handleAnswer(msg) {
   const fromPeerId = msg.fromPeerId;
-  const pc = peerConnections[fromPeerId];
-  if (!pc) return;
+  return runPeerOperation(fromPeerId, async () => {
+    const pc = peerConnections[fromPeerId];
+    if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") return;
 
-  // If for some reason we get an ANSWER at an unexpected time:
-  if (pc.signalingState !== "have-local-offer") {
-    console.warn(
-      `Ignoring unexpected ANSWER in signalingState= ${pc.signalingState}`
-    );
-    return;
-  }
-  pc.setRemoteDescription(new RTCSessionDescription(msg.answer)).catch(
-    (err) => {
-      console.error("Failed to setRemoteDescription(Answer):", err);
+    // Ignore delayed answers from an earlier negotiation.
+    if (pc.signalingState !== "have-local-offer") {
+      console.warn(
+        `Ignoring unexpected ANSWER in signalingState= ${pc.signalingState}`
+      );
+      return;
     }
-  );
+    await pc.setRemoteDescription(new RTCSessionDescription(msg.answer));
+    if (peerConnections[fromPeerId] === pc) await flushPendingPeerIce(pc);
+  });
 }
 
 function handleIceCandidateMsg(msg) {
   const fromPeerId = msg.fromPeerId;
-  const pc = peerConnections[fromPeerId];
-  if (!pc) return;
-
-  pc.addIceCandidate(new RTCIceCandidate(msg.candidate)).catch((err) => {
-    console.error("Error adding ICE candidate:", err);
+  return runPeerOperation(fromPeerId, async () => {
+    const pc = peerConnections[fromPeerId];
+    if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") return;
+    const candidate = new RTCIceCandidate(msg.candidate);
+    if (!pc.remoteDescription) {
+      const candidates = pendingPeerIce.get(pc) || [];
+      if (candidates.length < 256) candidates.push(candidate);
+      pendingPeerIce.set(pc, candidates);
+    } else {
+      await pc.addIceCandidate(candidate);
+    }
   });
 }
 
@@ -800,14 +1170,66 @@ function sendSignalingMessage(payload) {
   }
 }
 
-function sendTextToPeers(textVal) {
-  const msg = { payload: textVal, type: "text" };
+function textClipboardMessage(textVal) {
+  return {
+    payload: textVal,
+    type: "text",
+    metadata: { contentSizeBytes: new TextEncoder().encode(textVal).length },
+  };
+}
+
+async function sendTextToPeers(textVal) {
+  const generation = ++clipboardSendGeneration;
+  const recipients = Object.entries(dataChannels);
+  const msg = textClipboardMessage(textVal);
+  // Preserve the legacy P2P metadata contract as well as the new size field.
+  Object.assign(msg.metadata, {
+    id: typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() :
+      "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+        const r = Math.floor(Math.random() * 16);
+        return (c === "x" ? r : (r & 3) | 8).toString(16);
+      }),
+    isFragmented: false,
+    index: 0,
+    totalFragments: 1,
+    combinedRawPayloadSizeInBytes: msg.metadata.contentSizeBytes,
+  });
   const strMsg = JSON.stringify(msg);
-  for (const pid in dataChannels) {
-    const ch = dataChannels[pid];
-    if (ch && ch.readyState === "open") {
-      ch.send(strMsg);
+  const binaryRaw = await ClipCascadeBinary.encodeContent(textVal, "text");
+  if (generation !== clipboardSendGeneration) return;
+  let skipped = 0;
+  for (const [pid, ch] of recipients) {
+    if (generation !== clipboardSendGeneration) return;
+    if (ch === dataChannels[pid] && ch.readyState === "open") {
+      const limit = peerReceiveLimits.get(pid);
+      if (Number.isSafeInteger(limit) && msg.metadata.contentSizeBytes > limit) {
+        skipped++;
+        continue;
+      }
+      try {
+        if (ch._ccBinary) {
+          const parts = ClipCascadeBinary.fragments(binaryRaw);
+          for (let index = 0; index < parts.length; index++) {
+            const frame = ClipCascadeBinary.encodeFrame(parts[index], 'text', {...msg.metadata,
+              combinedRawPayloadSizeInBytes: binaryRaw.length, index, totalFragments: parts.length, isFragmented: parts.length > 1});
+            const deadline = Date.now() + 30000;
+            while (ch.bufferedAmount + frame.length > 1024 * 1024) {
+              if (generation !== clipboardSendGeneration) return;
+              if (ch.readyState !== 'open' || Date.now() > deadline) throw new Error('Data channel stalled');
+              await new Promise(resolve => setTimeout(resolve, 20));
+            }
+            if (generation !== clipboardSendGeneration) return;
+            if (ch !== dataChannels[pid] || ch.readyState !== 'open') break;
+            ch.send(frame);
+          }
+        } else ch.send(strMsg);
+      } catch (error) {
+        console.error("Could not send text to peer:", pid, error);
+      }
     }
+  }
+  if (skipped) {
+    showStatusMessage(`Text skipped for ${skipped} peer(s): exceeds their receive limit.`, "warning");
   }
 }
 
@@ -815,6 +1237,9 @@ function sendTextToPeers(textVal) {
              ========== COMMON MONITORING =========
          ----------------------------------------- */
 function displayIncomingMessage(message) {
+  // Peer keep-alives are connection traffic, not clipboard entries.
+  if (message && message._cc_keepalive === true) return;
+
   const timestamp = new Date().toISOString().replace(/[-:.]/g, "");
   const filename = `${timestamp}.txt`;
   const payload = message.payload || "";
@@ -836,7 +1261,9 @@ function displayIncomingMessage(message) {
     $("<button></button>")
       .addClass("btn btn-primary download-btn")
       .text("Download")
-      .on("click", () => downloadFile(filename, encodedText))
+      .on("click", function () {
+        downloadFile(filename, encodedText, this);
+      })
   );
   buttonContainer.append(
     $("<button></button>")
@@ -845,7 +1272,13 @@ function displayIncomingMessage(message) {
       .on("click", () => copyToClipboard(payload))
   );
 
-  row.append($("<td></td>").append(buttonContainer));
+  const actions = $("<td></td>").append(buttonContainer);
+  actions.append(
+    $("<div></div>")
+      .addClass("download-status")
+      .attr({ role: "status", "aria-live": "polite" })
+  );
+  row.append(actions);
   $(SELECTORS.conversationBody).append(row);
 }
 
@@ -876,6 +1309,19 @@ function onChangeUsernameClick() {
       alert("Error: Unable to update your username.");
     },
   });
+}
+
+async function showDefaultPasswordWarning() {
+  try {
+    const status = await $.getJSON(ENDPOINTS.defaultPasswordStatus);
+    document.getElementById("default-password-warning").hidden = !status.usingDefaultPassword;
+    const dialog = document.getElementById("default-password-dialog");
+    if (status.showPrompt && typeof dialog.showModal === "function") {
+      dialog.showModal();
+    }
+  } catch (error) {
+    console.error("Failed to check the default admin password:", error);
+  }
 }
 
 function onChangePasswordClick() {
@@ -966,43 +1412,242 @@ function logoutAllDevices(successCallback) {
                ============  ADMIN LOGIC  =========
                ----------------------------------------- */
 function loadAllUsers() {
-  $.ajax({
-    url: ENDPOINTS.adminUsers,
-    method: "GET",
-    success: (data) => {
-      populateUsersTable(data);
-    },
-    error: (err) => {
-      alert("Failed to load users");
-      console.error(err);
-    },
+  adminUsersTableController.reload();
+}
+
+/**
+ * Make table columns drag-resizable. Switches the table to fixed layout,
+ * locks each <th> at its current width, and adds a right-edge drag handle.
+ */
+function enableColumnResize(tableEl) {
+  if (!tableEl || tableEl.dataset.resizableInit === "1") return;
+  tableEl.dataset.resizableInit = "1";
+  tableEl.classList.add("table-resizable");
+
+  tableEl.querySelectorAll("thead th").forEach((th) => {
+    if (!th.style.width) th.style.width = th.offsetWidth + "px";
+
+    const handle = document.createElement("div");
+    handle.className = "col-resizer";
+    th.appendChild(handle);
+
+    let startX = 0;
+    let startW = 0;
+    const onMove = (e) => {
+      const dx = e.clientX - startX;
+      th.style.width = Math.max(40, startW + dx) + "px";
+    };
+    const onUp = () => {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      document.body.style.userSelect = "";
+    };
+    handle.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      startX = e.clientX;
+      startW = th.offsetWidth;
+      document.body.style.userSelect = "none";
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    });
+    handle.addEventListener("click", (e) => e.stopPropagation());
   });
 }
 
-function populateUsersTable(users) {
-  const tbody = $(SELECTORS.usersTableBody);
-  tbody.empty();
-  if (!Array.isArray(users)) return;
+/**
+ * Admin Users table controller — server-driven sort/filter/paginate.
+ * Built lazily on first reload so it can attach handlers once. State is
+ * thin (no client-side rows cache) since the backend owns every query.
+ */
+const adminUsersTableController = (() => {
+  const state = {
+    initialized: false,
+    content: [],
+    totalElements: 0,
+    totalPages: 1,
+    page: 0, // 0-based to match backend
+    pageSize: 10, // -1 means "All"
+    sortKey: "username",
+    sortDir: "asc",
+    search: "",
+    searchDebounce: null,
+  };
 
-  users.forEach((user) => {
-    const row = $("<tr></tr>");
-    row.append($("<td></td>").text(user.username));
-    row.append($("<td></td>").text(user.enabled ? "Enabled" : "Disabled"));
+  function reload() {
+    init();
+    const params = {
+      page: state.page,
+      size: state.pageSize,
+      sort: state.sortKey,
+      direction: state.sortDir,
+      search: state.search,
+    };
+    return $.ajax({
+      url: ENDPOINTS.adminUsersPage,
+      method: "GET",
+      data: params,
+    })
+      .done((data) => {
+        state.content = Array.isArray(data.content) ? data.content : [];
+        state.totalElements =
+          typeof data.totalElements === "number"
+            ? data.totalElements
+            : state.content.length;
+        state.totalPages =
+          typeof data.totalPages === "number" && data.totalPages > 0
+            ? data.totalPages
+            : 1;
+        if (typeof data.page === "number") state.page = data.page;
+        render();
+      })
+      .fail((err) => {
+        alert("Failed to load users");
+        console.error(err);
+      });
+  }
 
-    const actionTd = $("<td></td>");
-    const editBtn = $("<button class='btn btn-primary btn-sm'>Edit</button>");
-    editBtn.click(() => showEditUserModal(user));
+  function render() {
+    const tbody = $(SELECTORS.usersTableBody);
+    tbody.empty();
 
-    const deleteBtn = $(
-      "<button class='btn btn-danger btn-sm' style='margin-left:5px;'>Delete</button>"
+    state.content.forEach((user) => {
+      const row = $("<tr></tr>");
+      row.append($("<td></td>").text(user.username));
+      row.append($("<td></td>").text(user.enabled ? "Enabled" : "Disabled"));
+
+      const actionTd = $("<td></td>");
+      const editBtn = $("<button class='btn btn-primary btn-sm'>Edit</button>");
+      editBtn.click(() => showEditUserModal(user));
+
+      const deleteBtn = $(
+        "<button class='btn btn-danger btn-sm' style='margin-left:5px;'>Delete</button>"
+      );
+      deleteBtn.click(() => deleteUser(user.username));
+
+      const revokeBtn = $("<button class='btn btn-warning btn-sm' style='margin-left:5px;'>Revoke sessions</button>");
+      revokeBtn.click(() => {
+        if (!confirm(`Revoke all sessions for '${user.username}'?`)) return;
+        logoutUserFromAllDevices(user.username, () => {
+          if (user.username === $(SELECTORS.user).text()) window.location.href = "/login?expired";
+          else alert(`Sessions revoked for '${user.username}'.`);
+        });
+      });
+      actionTd.append(editBtn).append(revokeBtn).append(deleteBtn);
+      row.append(actionTd);
+      tbody.append(row);
+    });
+
+    // Header sort indicators
+    $(SELECTORS.usersTable + " thead th[data-key]").each(function () {
+      const $th = $(this);
+      $th.removeClass("sort-asc sort-desc");
+      if ($th.data("key") === state.sortKey) {
+        $th.addClass(state.sortDir === "asc" ? "sort-asc" : "sort-desc");
+      }
+    });
+
+    // Pager
+    const $pager = $(SELECTORS.adminUsersPager);
+    $pager.empty();
+    const total = state.totalElements;
+    const usingAll = state.pageSize <= 0;
+    const lo =
+      total === 0 ? 0 : usingAll ? 1 : state.page * state.pageSize + 1;
+    const hi = usingAll
+      ? total
+      : Math.min((state.page + 1) * state.pageSize, total);
+
+    const $prev = $(
+      "<button class='btn btn-default btn-sm'>Prev</button>"
+    ).prop("disabled", usingAll || state.page <= 0);
+    $prev.click(() => {
+      state.page = Math.max(0, state.page - 1);
+      reload();
+    });
+
+    const $pageLabel = $("<span class='page-info'></span>").text(
+      `Page ${state.page + 1} / ${state.totalPages}`
     );
-    deleteBtn.click(() => deleteUser(user.username));
 
-    actionTd.append(editBtn).append(deleteBtn);
-    row.append(actionTd);
-    tbody.append(row);
-  });
-}
+    const $next = $(
+      "<button class='btn btn-default btn-sm'>Next</button>"
+    ).prop("disabled", usingAll || state.page >= state.totalPages - 1);
+    $next.click(() => {
+      state.page = Math.min(state.totalPages - 1, state.page + 1);
+      reload();
+    });
+
+    const $size = $("<select class='form-control'></select>").css({
+      display: "inline-block",
+      width: "auto",
+    });
+    const pageSizeOptions = [
+      { value: 10, label: "10 / page" },
+      { value: 25, label: "25 / page" },
+      { value: 50, label: "50 / page" },
+      { value: 100, label: "100 / page" },
+      { value: -1, label: "All" },
+    ];
+    pageSizeOptions.forEach(({ value, label }) => {
+      $size.append(
+        $("<option></option>")
+          .val(value)
+          .text(label)
+          .prop("selected", value === state.pageSize)
+      );
+    });
+    $size.change(function () {
+      state.pageSize = Number($(this).val());
+      state.page = 0;
+      reload();
+    });
+
+    const $info = $("<span class='page-info'></span>").text(
+      `${lo}-${hi} of ${total}`
+    );
+
+    $pager
+      .append($prev)
+      .append($pageLabel)
+      .append($next)
+      .append($size)
+      .append($info);
+  }
+
+  function init() {
+    if (state.initialized) return;
+    state.initialized = true;
+
+    enableColumnResize(document.querySelector(SELECTORS.usersTable));
+
+    // Header click → toggle sort + reload from backend
+    $(SELECTORS.usersTable + " thead th.sortable").on("click", function () {
+      const key = $(this).data("key");
+      if (!key) return;
+      if (state.sortKey === key) {
+        state.sortDir = state.sortDir === "asc" ? "desc" : "asc";
+      } else {
+        state.sortKey = key;
+        state.sortDir = "asc";
+      }
+      state.page = 0;
+      reload();
+    });
+
+    // Search input (debounced) → reload from backend
+    $(SELECTORS.adminUsersSearch).on("input", function () {
+      state.search = $(this).val();
+      state.page = 0;
+      clearTimeout(state.searchDebounce);
+      state.searchDebounce = setTimeout(reload, 250);
+    });
+  }
+
+  return {
+    reload,
+  };
+})();
 
 function deleteUser(username) {
   if (!confirm(`Are you sure you want to delete user '${username}'?`)) {
@@ -1022,6 +1667,16 @@ function deleteUser(username) {
       alert("Failed to delete user");
       console.error(err);
     },
+  });
+}
+
+function revokeAllUserSessions() {
+  if (!confirm("Revoke sessions for every user? This also logs you out.")) return;
+  $.ajax({
+    url: ENDPOINTS.adminLogoutAllSessions,
+    method: "DELETE",
+    success: () => { window.location.href = "/login?expired"; },
+    error: () => alert("Failed to revoke all sessions."),
   });
 }
 

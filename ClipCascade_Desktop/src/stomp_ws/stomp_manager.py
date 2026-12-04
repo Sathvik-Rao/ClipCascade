@@ -1,9 +1,10 @@
 import json
 import logging
-import time
 
 
 from interfaces.ws_interface import WSInterface
+from utils import binary_protocol as binary
+from utils.reconnect import ReconnectMixin
 from stomp_ws.client import Client
 from core.config import Config
 from utils.cipher_manager import CipherManager
@@ -16,6 +17,8 @@ from utils.protocol_v2 import (
     wrap_outbound,
 )
 from clipboard.clipboard_manager import ClipboardManager
+from utils.transfer_limits import (LIMIT_HEADER, SIZE_FIELD, receive_limit_header, valid_size,
+                                  metadata_size, allows_content, receive_limit, content_size)
 from utils.notification_manager import NotificationManager
 from utils.request_manager import RequestManager
 from utils.ssl_helper import websocket_sslopt_for_config
@@ -27,9 +30,10 @@ else:
     from gui.tray import TaskbarPanel
 
 
-class STOMPManager(WSInterface):
+class STOMPManager(ReconnectMixin, WSInterface):
     def __init__(self, config: Config, is_login_phase=True):
         self.config = config
+        self._transfer_generation = 0
         self.clipboard_manager = ClipboardManager(self.config)
         self.cipher_manager = CipherManager(self.config)
         self.notification_manager = NotificationManager(self.config)
@@ -43,6 +47,7 @@ class STOMPManager(WSInterface):
         self.is_connected = False
         self.disconnected = False
         self.is_auto_reconnecting = False
+        self._init_reconnect()
 
     def set_tray_ref(self, sys_tray: TaskbarPanel):
         """
@@ -57,28 +62,45 @@ class STOMPManager(WSInterface):
         return (RECONNECT_WS_TIMER * 1000) + WEBSOCKET_TIMEOUT
 
     def get_stats(self):
-        return None
+        if not self.is_connected:
+            return "Disconnected" if self.disconnected else "Reconnecting…"
+        loading = self.clipboard_manager.get_loading_status()
+        if loading:
+            return f"Connected | {loading}"
+        return "Connected"
 
-    def connect(self) -> tuple[bool, str]:
+    def _connect_once(self) -> tuple[bool, str]:
         try:
             if self.is_connected:
                 return True, ""
+            if self.client is not None:
+                self.client.disconnect()
             ensure_device_id(self.config.data)
-            self.client = Client(
+            client = Client(
                 self.config.data["websocket_url"],
                 headers={
                     "Cookie": RequestManager.format_cookie(
                         self.config.data["cookie"]
                     )
                 },
-                on_close_callback=self._on_close,
+                on_close_callback=lambda: self._on_close(client),
                 sslopt=websocket_sslopt_for_config(self.config),
             )
-            self.client.connect(
+            self.client = client
+            client.connect(
+                # Deliberately no x-clipcascade-binary (CCB1) and no
+                # x-clipcascade-recipient-updates: binary frames carry no
+                # protocol v2 envelope, and recipient snapshots only serve
+                # binary routing. Every clipboard message stays on the JSON
+                # path, where replay and metadata binding are enforced.
+                headers={
+                    "x-clipcascade-no-self-echo": "true",
+                    LIMIT_HEADER: receive_limit_header(self.config),
+                },
                 timeout=WEBSOCKET_TIMEOUT,
-                connectCallback=lambda _: self.client.subscribe(  # receive event
+                connectCallback=lambda _: client.subscribe(  # receive event
                     destination=SUBSCRIPTION_DESTINATION,
-                    callback=self._receive,
+                    callback=lambda frame: self._receive(frame) if self.client is client and not self.disconnected else None,
                 ),
             )
             if self.disconnected:
@@ -87,7 +109,10 @@ class STOMPManager(WSInterface):
 
             # logging.info("Websocket connected")
             self.is_connected = True
+            if not client.connected:
+                raise ConnectionError("STOMP connection closed during handshake")
             self.is_auto_reconnecting = False
+            self._reconnect_attempts = 0
             if not self.first_conn_lost:
                 self.first_conn_lost = True
                 self.notification_manager.notify(
@@ -96,14 +121,23 @@ class STOMPManager(WSInterface):
                 )
 
             # send event
-            self.clipboard_manager.on_copy(self.send)
+            self.clipboard_manager.on_copy(self.send, self._on_local_change)
             return True, "Websocket connected"
         except Exception as e:
+            self.is_connected = False
+            if self.client is not None:
+                try:
+                    self.client.disconnect()
+                except Exception:
+                    logging.exception("Failed to close unsuccessful STOMP connection")
             msg = f"Failed to connect websocket: {e}"
             logging.error(msg)
             return False, msg
 
-    def _on_close(self):
+    def _on_close(self, client=None):
+        if client is not None and client is not self.client:
+            return
+        self._transfer_generation += 1
         self.is_connected = False
         # Auto Reconnect
         if not self.is_login_phase and not self.disconnected:
@@ -114,15 +148,30 @@ class STOMPManager(WSInterface):
                     message="Check your internet connection. Retrying...",
                 )
                 self.first_conn_lost = False
-            time.sleep(RECONNECT_WS_TIMER)  # seconds
-            self.connect()
+            self._start_reconnect()
 
-    def send(self, payload: str, payload_type: str = "text"):
+    def _on_local_change(self):
+        self._transfer_generation += 1
+
+    def send(self, payload: str, payload_type: str = "text", is_current=lambda: True, content_size_bytes=None):
+        generation = self._transfer_generation
+        client = self.client
+        if not is_current() or not self.config.data.get("send_clipboard", True):
+            return
         try:
             if self.is_connected:
-                if self.clipboard_manager.has_clipboard_changed(payload):
+                payload_hash = self.clipboard_manager.hash_clipboard(payload, payload_type)
+                if payload_hash != self.clipboard_manager.previous_clipboard_hash:
+                    if not valid_size(content_size_bytes):
+                        content_size_bytes = content_size(payload, payload_type)
+                    # Clipboard data leaves only as a protocol v2 envelope in a
+                    # JSON frame; binary CCB1 is never sent (see _connect_once).
+                    wire_payload = binary.legacy_content(payload, payload_type)
+                    if (not is_current() or generation != self._transfer_generation or not self.is_connected
+                            or client is not self.client or not self.config.data.get("send_clipboard", True)):
+                        return
                     body = wrap_outbound(
-                        payload=payload,
+                        payload=wire_payload,
                         payload_type=payload_type,
                         config_data=self.config.data,
                         cipher_manager=self.cipher_manager,
@@ -133,16 +182,40 @@ class STOMPManager(WSInterface):
                     # The server relays only {payload, type, metadata}, so the
                     # envelope travels inside payload or it does not arrive.
                     frame = build_transport_frame(body, payload_type=payload_type)
-                    self.client.send(
-                        destination=SEND_DESTINATION, body=json.dumps(frame)
-                    )
+                    if valid_size(content_size_bytes):
+                        # Lets the server skip receivers below their limit. The
+                        # hint is not authenticated; receivers only ever drop on it.
+                        frame["metadata"] = {SIZE_FIELD: content_size_bytes}
+                    client.send(destination=SEND_DESTINATION, body=json.dumps(frame))
+                    if generation == self._transfer_generation and client is self.client:
+                        self.clipboard_manager.previous_clipboard_hash = payload_hash
         except Exception as e:
             logging.error(f"Failed to send data: {e}")
 
     def _receive(self, frame: any) -> str:
+        # Only JSON text frames can carry a protocol v2 envelope. A binary
+        # (CCB1) frame would skip replay, timestamp and metadata-binding checks,
+        # so it is refused here, before anything decodes it. This client never
+        # advertises CCB1, so a binary frame is unsolicited.
+        if not isinstance(frame.body, str):
+            logging.warning("Rejected binary STOMP frame: binary clipboard transfer is not supported")
+            return
+        generation = self._transfer_generation
+        if not self.config.data.get("receive_clipboard", True):
+            return
         try:
             if self.is_connected:
                 body = json.loads(frame.body)
+                if isinstance(body, dict) and "_cc_control" in body:
+                    # Relay control messages are never clipboard data and must
+                    # never reach decryption. This client does not request them.
+                    return
+                if isinstance(body, dict) and not allows_content(
+                    receive_limit(self.config), metadata_size(body.get("metadata"))
+                ):
+                    # The size hint is unauthenticated and can only cause a drop.
+                    logging.info("Incoming clipboard content exceeds the local size limit")
+                    return
                 envelope = extract_transport_envelope(body)
                 payload, payload_type = unwrap_inbound(
                     envelope,
@@ -152,10 +225,16 @@ class STOMPManager(WSInterface):
                     local_device_id=self.config.data.get("device_id") or None,
                     allow_legacy_v1=bool(self.config.data.get("allow_legacy_v1")),
                 )
-
-                if self.clipboard_manager.has_clipboard_changed(payload):
-                    self.clipboard_manager.base64_to_clipboard(
-                        base64_string=payload, type_=payload_type
+                payload = self.clipboard_manager.decode_inbound_content(payload, payload_type)
+                if generation != self._transfer_generation:
+                    return
+                if self.clipboard_manager.has_clipboard_changed(payload, payload_type):
+                    self._on_local_change()
+                    generation = self._transfer_generation
+                    self.clipboard_manager.cancel_preparation()
+                    self.clipboard_manager.content_to_clipboard(
+                        content=payload, type_=payload_type,
+                        is_current=lambda: generation == self._transfer_generation
                     )
         except json.decoder.JSONDecodeError:
             logging.error(
@@ -191,12 +270,10 @@ class STOMPManager(WSInterface):
             ),
         )
 
-    def manual_reconnect(self):
-        if not self.is_auto_reconnecting:
-            self.disconnected = False
-            self.connect()
-
     def disconnect(self):
+        self._on_local_change()
+        self._stop_reconnect()
+        self.is_connected = False
         try:
             self.clipboard_manager.previous_clipboard_hash = 0
             self.disconnected = True

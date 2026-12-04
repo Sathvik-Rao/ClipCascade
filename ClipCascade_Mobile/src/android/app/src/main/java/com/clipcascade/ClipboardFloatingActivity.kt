@@ -13,8 +13,6 @@ import androidx.appcompat.app.AppCompatActivity
 import com.facebook.react.modules.core.DeviceEventManagerModule
 import com.facebook.react.ReactInstanceManager
 import com.facebook.react.bridge.ReactContext
-import com.facebook.react.bridge.Arguments
-import com.facebook.react.bridge.WritableMap
 
 class ClipboardFloatingActivity : AppCompatActivity() {
 
@@ -70,42 +68,11 @@ class ClipboardFloatingActivity : AppCompatActivity() {
     }
 
     private fun getClipboardContent() {
-        val clip = clipboardManager.primaryClip
-        if (clip != null && clip.itemCount > 0) {
-
-            val description = clip.description
-            if (description == null) {
-                return
-            }
-
-            val mimeType = description.getMimeType(0)
-            if (mimeType == null) {
-                return
-            }
-
-            val item = clip.getItemAt(0)
-            val params: WritableMap = Arguments.createMap()
-            
-            if (mimeType.startsWith("text/") && item.text != null) {
-                // Text
-                params.putString("content", item.text.toString())
-                params.putString("type", "text")
-            }
-            else if (mimeType.startsWith("image/") && item.uri != null) {
-                // Image
-                params.putString("content", item.uri.toString())
-                params.putString("type", "image")
-            }
-            else if (item.uri != null) {
-                // Files
-                params.putString("content", item.uri.toString())
-                params.putString("type", "files")
-            }
-
-            // Emit event to JS
+        ClipboardObservations.observe(clipboardManager.primaryClip, contentResolver)?.let { update ->
+            if (!update.isEcho) PendingShares.clear()
             reactContext
                 ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-                ?.emit("onClipboardChange", params) 
+                ?.emit("onClipboardChange", update.toMap())
         }
     }
 
@@ -151,8 +118,11 @@ class ClipboardFloatingActivity : AppCompatActivity() {
     companion object {
         fun getIntent(context: Context): Intent {
             return Intent(context.applicationContext, ClipboardFloatingActivity::class.java).apply {
+                // The share activity owns temporary attachment URI grants.
+                // Never clear or reuse its task while background reads run.
+                // This short-lived helper finishes its own separate task.
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                        Intent.FLAG_ACTIVITY_MULTIPLE_TASK or
                         Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
             }
         }

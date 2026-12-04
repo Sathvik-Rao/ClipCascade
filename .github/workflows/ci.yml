@@ -115,7 +115,12 @@ jobs:
       - run: npm ci
       - run: npm run lint
       - run: npm test -- --watchAll=false
-      - run: npm audit --omit=dev --audit-level=high
+      # High and critical advisories fail the build, except the few listed with a
+      # reason and a review date in scripts/npm-audit-gate.mjs.
+      - name: npm audit (high and critical)
+        run: |
+          npm audit --omit=dev --json > "$RUNNER_TEMP/audit.json" || true
+          node ../../scripts/npm-audit-gate.mjs "$RUNNER_TEMP/audit.json"
 
   mobile-android:
     runs-on: ubuntu-latest

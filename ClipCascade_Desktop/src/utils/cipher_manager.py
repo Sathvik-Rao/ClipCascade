@@ -38,8 +38,10 @@ class CipherManager:
         )
 
     def encrypt(self, plaintext: str, aad: bytes | None = None) -> dict:
+        return self.encrypt_bytes(plaintext.encode("utf-8"), aad)
+
+    def encrypt_bytes(self, plaintext_bytes: bytes, aad: bytes | None = None) -> dict:
         key = self.config.data["hashed_password"]
-        plaintext_bytes = plaintext.encode("utf-8")
         cipher = AES.new(key, self.mode, nonce=get_random_bytes(GCM_NONCE_SIZE_BYTES))
         if aad:
             cipher.update(aad)
@@ -53,11 +55,20 @@ class CipherManager:
         tag: bytes,
         aad: bytes | None = None,
     ) -> str:
+        return self.decrypt_bytes(nonce, ciphertext, tag, aad).decode()
+
+    def decrypt_bytes(
+        self,
+        nonce: bytes,
+        ciphertext: bytes,
+        tag: bytes,
+        aad: bytes | None = None,
+    ) -> bytes:
         key = self.config.data["hashed_password"]
         cipher = AES.new(key, self.mode, nonce=nonce)
         if aad:
             cipher.update(aad)
-        return cipher.decrypt_and_verify(ciphertext, tag).decode()
+        return cipher.decrypt_and_verify(ciphertext, tag)
 
     @staticmethod
     def encode_to_json_string(**kwargs: bytes) -> str:

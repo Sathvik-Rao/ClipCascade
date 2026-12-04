@@ -6,7 +6,7 @@ import android.content.Context
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
-import com.facebook.react.bridge.Arguments
+import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.WritableMap
 import com.facebook.react.modules.core.DeviceEventManagerModule
 
@@ -24,8 +24,8 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) :
         reactContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var listener: ClipboardManager.OnPrimaryClipChangedListener? = null
     private var isListening = false
-    private var lastEmittedTime: Long = 0
-    private val debounceTime: Long = 250
+    private var lastEmittedTime: Long = 0 // for clipboard listener debounce
+    private val debounceTime: Long = 0 // milliseconds (increase to debounce clipboard listener)
 
     override fun getName(): String {
         return "ClipboardListener"
@@ -37,15 +37,40 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) :
             return
         }
 
+        // Existing clipboard content is a baseline, not a fresh copy. On newer
+        // Android versions background access may be denied; the foreground
+        // share activity also records a baseline when a share is accepted.
+        try {
+            ClipboardObservations.baseline(clipboardManager.primaryClip, reactApplicationContext.contentResolver)
+        } catch (_: SecurityException) {}
+
+        // Clipboard listener (primary-clip changes only)
         listener = ClipboardManager.OnPrimaryClipChangedListener {
-            emitCurrentClipboard()
+            try {
+                ClipboardObservations.observe(clipboardManager.primaryClip, reactApplicationContext.contentResolver)
+                    ?.let {
+                        if (!it.isEcho) PendingShares.clear()
+                        sendEventToJS(it.toMap())
+                    }
+            } catch (e: Exception) {
+                android.util.Log.e("ClipCascade", "Failed to read clipboard", e)
+            }
         }
         clipboardManager.addPrimaryClipChangedListener(listener)
         isListening = true
     }
 
     @ReactMethod
-    fun stopListening() {
+    fun stopListening(promise: Promise) {
+        try {
+            stopClipboardListener()
+            promise.resolve(null)
+        } catch (error: Exception) {
+            promise.reject("CLIPBOARD_STOP_FAILED", "Clipboard monitoring could not finish stopping", error)
+        }
+    }
+
+    private fun stopClipboardListener() {
         listener?.let {
             clipboardManager.removePrimaryClipChangedListener(it)
             listener = null
@@ -58,44 +83,25 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) :
      */
     @ReactMethod
     fun captureNow() {
-        emitCurrentClipboard(force = true)
+        try {
+            ClipboardObservations.capture(clipboardManager.primaryClip, reactApplicationContext.contentResolver)
+                ?.let {
+                    if (!it.isEcho) PendingShares.clear()
+                    sendEventToJS(it.toMap(), force = true)
+                }
+        } catch (e: Exception) {
+            android.util.Log.e("ClipCascade", "Failed to capture clipboard", e)
+        }
     }
 
-    private fun emitCurrentClipboard(force: Boolean = false) {
-        val clip = clipboardManager.primaryClip
-        if (clip == null || clip.itemCount <= 0) {
-            return
-        }
-
-        val description = clip.description ?: return
-        val mimeType = description.getMimeType(0) ?: return
-        val item = clip.getItemAt(0)
-        val params: WritableMap = Arguments.createMap()
-
-        when {
-            mimeType.startsWith("text/") && item.text != null -> {
-                params.putString("content", item.text.toString())
-                params.putString("type", "text")
-            }
-            mimeType.startsWith("image/") && item.uri != null -> {
-                params.putString("content", item.uri.toString())
-                params.putString("type", "image")
-            }
-            item.uri != null -> {
-                params.putString("content", item.uri.toString())
-                params.putString("type", "files")
-            }
-            else -> return
-        }
-
+    private fun sendEventToJS(params: WritableMap, force: Boolean = false) {
         val currentTime = System.currentTimeMillis()
-        if (!force && currentTime - lastEmittedTime <= debounceTime) {
-            return
+        if (force || currentTime - lastEmittedTime > debounceTime) {
+            lastEmittedTime = currentTime
+            reactApplicationContext
+                .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                .emit("onClipboardChange", params)
         }
-        lastEmittedTime = currentTime
-        reactApplicationContext
-            .getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
-            .emit("onClipboardChange", params)
     }
 
     @ReactMethod

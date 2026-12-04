@@ -4,16 +4,23 @@ import time
 import websocket
 import asyncio
 import uuid
+from collections import OrderedDict
 
 from threading import Lock, Thread
 from typing import Dict, List, Optional
 from core.config import Config
 from interfaces.ws_interface import WSInterface
+from utils import binary_protocol as binary
+from utils.reconnect import ReconnectMixin
+from utils.transfer_flow import send_shared_fragments, TransferSuperseded
+from utils.transfer_limits import (valid_size, receive_limit, capability_message,
+                                  read_capability, allows_content, metadata_size, content_size)
 from utils.cipher_manager import CipherManager
 from clipboard.clipboard_manager import ClipboardManager
 from utils.notification_manager import NotificationManager
 from utils.request_manager import RequestManager
 from utils.ssl_helper import websocket_sslopt_for_config
+from utils.aioice_compat import install_stun_retry_guard
 from utils.protocol_v2 import (
     ReplayCache,
     decrypt_legacy_blob,
@@ -21,7 +28,6 @@ from utils.protocol_v2 import (
     wrap_outbound,
     unwrap_inbound,
 )
-from utils.stream_transfer import fragment_utf8_string
 from utils.device_trust import (
     load_or_create_identity,
     sign_signaling,
@@ -44,11 +50,12 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
 else:
     from gui.tray import TaskbarPanel
 
-class P2PManager(WSInterface):
+class P2PManager(ReconnectMixin, WSInterface):
     MAX_RECEIVING_FRAGMENTS = 4096
     MAX_FRAGMENT_ID_LENGTH = 64
 
     def __init__(self, config: Config, is_login_phase=True):
+        install_stun_retry_guard()
         self.config = config
         self.clipboard_manager = ClipboardManager(self.config)
         self.cipher_manager = CipherManager(self.config)
@@ -61,15 +68,26 @@ class P2PManager(WSInterface):
         self.is_connected = False
         self.disconnected = False
         self.is_auto_reconnecting = False
-        self._suppress_auto_reconnect_once = False
         self.is_clipboard_monitoring_on = False
+        self._init_reconnect()
+        self._disconnect_future = None
 
         # Fragment variables
+        self._send_generation = 0
+        self._preparation_lock = asyncio.Lock()
+        self._discarded_fragments = OrderedDict()
+        self._peer_receive_limits = {}
         self.sending_fragment_id = ""  # The id of the fragment currently being sent
-        self.receiving_fragments: dict = {}  # Mapping: fragmentid:str -> fragment:list[str]
+        # Mapping: fragment_id:str -> {"last_received_at": float, "fragments": list[str]}
+        # Refresh the timestamp on each fragment so a dropped final
+        # fragment doesn't leak memory forever.
+        self.receiving_fragments: dict = {}
         self.sending_fragment_stats: str = None
         self.receiving_fragment_stats: str = None
         self._stream_received_bytes: dict = {}  # stream_id -> assembled byte count
+        # Allocating a counter and persisting it must not interleave between
+        # two concurrent sends, or both would carry the same counter.
+        self._envelope_lock = Lock()
 
         # Device identity + trust (signed signaling)
         self._identity = None
@@ -95,6 +113,9 @@ class P2PManager(WSInterface):
         self._p2p_shutting_down: bool = False
         # Serialize recover + offer handling per peer (same asyncio loop as signaling handlers).
         self._peer_recovery_locks: Dict[str, asyncio.Lock] = {}
+        self._peer_retry_attempts: dict[str, int] = {}
+        self._peer_connection_deadlines: dict[str, asyncio.TimerHandle] = {}
+        self._pending_ice: dict[str, list] = {}
         self._dc_heartbeat_handle: Optional[asyncio.TimerHandle] = None
 
         # Event loop for asyncio
@@ -117,7 +138,8 @@ class P2PManager(WSInterface):
         self._dc_heartbeat_handle = None
         if self.disconnected or self._p2p_shutting_down or not self.is_connected:
             return
-        ping = json.dumps({"_cc_keepalive": True})
+        self._prune_stale_receiving_fragments()
+        ping = capability_message(self.config)
         for ch in list(self.data_channels.values()):
             try:
                 if getattr(ch, "readyState", "") == "open":
@@ -150,15 +172,21 @@ class P2PManager(WSInterface):
         """Set live_connections from open data channels (avoids +/- drift and negatives)."""
         with self._live_connections_lock:
             self.live_connections = sum(
-                1 for ch in self.data_channels.values() if getattr(ch, "readyState", "") == "open"
+                1 for ch in list(self.data_channels.values()) if getattr(ch, "readyState", "") == "open"
             )
 
     def get_stats(self) -> str:
         self._sync_live_connections_count()
-        stats = "📊"
         with self._live_connections_lock:
             n = self.live_connections
-        stats += f" Peers: {n}"
+        if not self.is_connected and (self.disconnected or n == 0):
+            return "Disconnected" if self.disconnected else "Reconnecting…"
+        stats = f"📊 Peers: {n}"
+        if not self.is_connected:
+            stats += " | Signaling: Reconnecting…"
+        loading = self.clipboard_manager.get_loading_status()
+        if loading:
+            stats += f" | {loading}"
         if self.sending_fragment_stats is not None:
             stats += f" | Sending: {self.sending_fragment_stats}"
         if self.receiving_fragment_stats is not None:
@@ -170,20 +198,24 @@ class P2PManager(WSInterface):
         Returns the total timeout value in milliseconds."""
         return (RECONNECT_WS_TIMER * 1000) + WEBSOCKET_TIMEOUT
 
-    def connect(self) -> tuple[bool, str]:
+    def _connect_once(self) -> tuple[bool, str]:
         """
         Connects to the P2P websocket signaling server.
         """
         try:
+            if self._disconnect_future is not None:
+                self._disconnect_future.result(timeout=90)
+                self._disconnect_future = None
             if self.ws_client is not None:
                 if self.is_connected:
                     return True, ""
-                try:
-                    self.ws_client.close()
-                except Exception:
-                    pass
-                self.ws_client = None
+                self.ws_close()
 
+            # Cleanup must finish before starting the socket: doing this in
+            # on_open can consume the entire WebSocket handshake timeout.
+            self.schedule_task(self._prepare_reconnect_bootstrap()).result(timeout=90)
+            if self.disconnected:
+                return False, "Websocket disconnected"
             self.ws_client = websocket.WebSocketApp(
                 url=self.config.data["websocket_url"],
                 header={"Cookie": RequestManager.format_cookie(self.config.data["cookie"])},
@@ -209,23 +241,24 @@ class P2PManager(WSInterface):
             if not self.is_clipboard_monitoring_on:
                 # Start clipboard monitoring
                 self.is_clipboard_monitoring_on = True
-                self.clipboard_manager.on_copy(self.send)
-
-            if not self.is_login_phase:
-                return True, ""
+                self.clipboard_manager.on_copy(self.send, self._on_local_change, self.can_send_content)
 
             total_ms = 0
             while self.is_connected is False:
+                if self.disconnected:
+                    self.ws_close()
+                    return False, "Websocket disconnected"
                 time.sleep(0.25)
                 total_ms += 250
                 if 0 < WEBSOCKET_TIMEOUT < total_ms:
-                    self.ws_client.close()
+                    self.ws_close()
                     raise TimeoutError(
                         f"Connection to {self.config.data['websocket_url']} timed out"
                     )
 
             return True, "Websocket connected"
         except Exception as e:
+            self.is_connected = False
             msg = f"Failed to connect websocket: {e}"
             logging.error(msg)
             try:
@@ -235,11 +268,9 @@ class P2PManager(WSInterface):
             return False, msg
 
     def _on_ws_close(self, ws, *args):
-        self.ws_client = None
-        self.is_connected = False
-        if self._suppress_auto_reconnect_once:
-            self._suppress_auto_reconnect_once = False
+        if ws is not self.ws_client:
             return
+        self.is_connected = False
         # Auto Reconnect
         if not self.is_login_phase and not self.disconnected:
             self.is_auto_reconnecting = True
@@ -249,18 +280,11 @@ class P2PManager(WSInterface):
                     message="Check your internet connection. Retrying...",
                 )
                 self.first_conn_lost = False
-            time.sleep(RECONNECT_WS_TIMER)  # seconds
-            self.connect()
-
-    def manual_reconnect(self):
-        if not self.is_auto_reconnecting:
-            self.disconnected = False
-            self._suppress_auto_reconnect_once = self.ws_client is not None
-            self.ws_close()
-            self.is_connected = False
-            self.connect()
+            self._start_reconnect()
 
     def _on_ws_message(self, ws, message):
+        if ws is not self.ws_client:
+            return
         self.schedule_task(self._on_ws_message_async(message))
 
     def _ensure_identity(self):
@@ -406,8 +430,8 @@ class P2PManager(WSInterface):
                     if device_id and pem:
                         self._trust_store.trust(device_id, pem, label="paired")
 
-        except Exception as e:
-            logging.error(f"Failed to handle websocket message: {e}")
+        except Exception:
+            logging.exception("Failed to handle websocket message")
 
     async def _prepare_reconnect_bootstrap(self):
         """
@@ -420,26 +444,18 @@ class P2PManager(WSInterface):
         await self._cleanup_peer_connections(clear_bootstrap_state=False)
 
     def _on_ws_open(self, ws, *args):
+        if ws is not self.ws_client:
+            return
         try:
             if self.disconnected:
                 self.disconnect()
                 return
 
-            # Tear down WebRTC after any signaling reconnect so PEER_LIST recreates PCs.
-            try:
-                fut = asyncio.run_coroutine_threadsafe(
-                    self._prepare_reconnect_bootstrap(), self.loop
-                )
-                # Upper bound: N peers * P2P_PC_CLOSE_TIMEOUT + margin;
-                fut.result(timeout=90)
-            except Exception as e:
-                logging.warning(
-                    "P2P peer cleanup on signaling open: %s",
-                    e if str(e) else type(e).__name__,
-                )
-
+            if ws is not self.ws_client or self.disconnected:
+                return
             self.is_connected = True
             self.is_auto_reconnecting = False
+            self._reconnect_attempts = 0
             self.loop.call_soon_threadsafe(self._restart_dc_heartbeat)
             if not self.first_conn_lost:
                 self.first_conn_lost = True
@@ -480,11 +496,44 @@ class P2PManager(WSInterface):
 
     def ws_close(self):
         if self.ws_client is not None:
-            self.ws_client.close()
+            ws = self.ws_client
             self.ws_client = None
+            ws.close()
 
     def disconnect(self):
-        self.schedule_task(self._disconnect())
+        self._stop_reconnect()
+        self.is_connected = False
+        self._disconnect_future = self.schedule_task(self._disconnect())
+
+    def shutdown(self, timeout=5):
+        """Finish pending disconnect work and stop the loop at application exit.
+
+        Called from the shutdown worker, never from AppKit or the asyncio loop.
+        Ordinary tray Disconnect keeps the loop alive for reconnection.
+        """
+        self._stop_reconnect()
+        deadline = time.monotonic() + timeout
+        try:
+            if self._disconnect_future is not None:
+                self._disconnect_future.result(timeout=timeout * 0.8)
+        finally:
+            try:
+                # Signaling/ICE tasks can still be alive after peers close.
+                # Cancel them on their own loop before releasing the loop.
+                self.schedule_task(self._cancel_shutdown_tasks()).result(
+                    timeout=max(0, deadline - time.monotonic())
+                )
+            finally:
+                self.loop.call_soon_threadsafe(self.loop.stop)
+                self.loop_thread.join(timeout=max(0, deadline - time.monotonic()))
+                if not self.loop_thread.is_alive():
+                    self.loop.close()
+
+    async def _cancel_shutdown_tasks(self):
+        tasks = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _disconnect(self):
         """
@@ -494,7 +543,6 @@ class P2PManager(WSInterface):
         """
         try:
             self.clipboard_manager.previous_clipboard_hash = 0
-            self.disconnected = True
             self.first_conn_lost = True
 
             # Close the websocket
@@ -516,7 +564,13 @@ class P2PManager(WSInterface):
 
     async def _cleanup_peer_connections(self, clear_bootstrap_state: bool = True):
         self._p2p_shutting_down = True
+        for peer_id in list(self._peer_connection_deadlines):
+            self._cancel_peer_connection_deadline(peer_id)
         self._cancel_dc_heartbeat()
+        self.reset_sending_fragment_id()
+        self.clipboard_manager.cancel_preparation()
+        self.reset_receiving_fragments()
+        self._peer_receive_limits.clear()
         try:
             try:
                 for dc in list(self.data_channels.values()):
@@ -527,7 +581,7 @@ class P2PManager(WSInterface):
 
                 for pc in list(self.peer_connections.values()):
                     try:
-                        await asyncio.wait_for(pc.close(), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
+                        await asyncio.wait_for(self._close_peer_connection(pc), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
                     except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                         pass
             finally:
@@ -539,6 +593,8 @@ class P2PManager(WSInterface):
                 if clear_bootstrap_state:
                     self._pending_peer_list = None
                 self._peer_recovery_locks.clear()
+                self._peer_retry_attempts.clear()
+                self._pending_ice.clear()
                 with self._live_connections_lock:
                     self.live_connections = 0
         finally:
@@ -560,23 +616,26 @@ class P2PManager(WSInterface):
             return
 
         # 3) For each peer, if we have no RTCPeerConnection, create one
-        for pid in self.peers:
+        for pid in list(self.peers):
             if pid == self.my_peer_id:
                 continue  # Ignore self
 
-            if pid not in self.peer_connections:
-                pc = self._create_peer_connection(pid)
-                self.peer_connections[pid] = pc
+            async with self._get_peer_lock(pid):
+                if self._p2p_shutting_down or pid not in self.peers or self.my_peer_id is None:
+                    continue
+                if pid not in self.peer_connections:
+                    pc = self._create_peer_connection(pid)
+                    self.peer_connections[pid] = pc
 
-                # TIE-BREAKER logic:
-                # We only createOffer if we are the "lesser" peer ID (i.e. myPeerId < pid).
-                # This helps avoid collisions where both sides create an offer simultaneously.
-                if self.my_peer_id < pid:
-                    # We are the "offerer"
-                    channel = pc.createDataChannel("cliptext")
-                    self.data_channels[pid] = channel
-                    self._setup_data_channel(pid, channel)
-                    await self._create_offer(pid)
+                    # TIE-BREAKER logic:
+                    # We only createOffer if we are the "lesser" peer ID (i.e. myPeerId < pid).
+                    # This helps avoid collisions where both sides create an offer simultaneously.
+                    if self.my_peer_id < pid:
+                        # We are the "offerer"
+                        channel = pc.createDataChannel("cliptext")
+                        self.data_channels[pid] = channel
+                        self._setup_data_channel(pid, channel)
+                        await self._create_offer(pid)
 
     async def _remove_stale_peers(self, updated_peers):
         """
@@ -585,9 +644,13 @@ class P2PManager(WSInterface):
         # Find which peers are no longer present
         stale_ids = set(self.peer_connections.keys()) - updated_peers
         for old_pid in stale_ids:
+            self._cancel_peer_connection_deadline(old_pid)
             logging.debug(f"Removing stale peer: {old_pid}")
             self._peer_recovery_locks.pop(old_pid, None)
+            self._peer_retry_attempts.pop(old_pid, None)
+            self._pending_ice.pop(old_pid, None)
             # Close data channel
+            self._drop_peer_fragments(old_pid)
             dc = self.data_channels.pop(old_pid, None)
             if dc is not None:
                 try:
@@ -599,7 +662,7 @@ class P2PManager(WSInterface):
             pc = self.peer_connections.pop(old_pid, None)
             if pc is not None:
                 try:
-                    await asyncio.wait_for(pc.close(), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
+                    await asyncio.wait_for(self._close_peer_connection(pc), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
                 except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                     pass
 
@@ -612,18 +675,41 @@ class P2PManager(WSInterface):
             self._peer_recovery_locks[peer_id] = lock
         return lock
 
+    async def _close_peer_connection(self, pc) -> None:
+        # aioice 0.9 (used by aiortc 1.10) cancels ICE checks without
+        # awaiting them. Drain them before closing UDP sockets so their STUN
+        # retry timers cannot run against a disposed transport. This private
+        # compatibility access is optional for other aiortc versions.
+        sctp = getattr(pc, "sctp", None)
+        dtls = getattr(sctp, "transport", None)
+        ice = getattr(dtls, "transport", None)
+        connection = getattr(ice, "_connection", None)
+        tasks = [
+            check.task for check in getattr(connection, "_check_list", [])
+            if check.task is not None and not check.task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        await pc.close()
+
     async def _dispose_peer_connection(self, peer_id: str) -> None:
         """Close and drop one peer's DC/PC without changing self.peers (used by recovery and offer handling)."""
+        self._cancel_peer_connection_deadline(peer_id)
+        self._pending_ice.pop(peer_id, None)
+        # Invalidate both objects before close callbacks can request recovery.
+        pc = self.peer_connections.pop(peer_id, None)
+        self._drop_peer_fragments(peer_id)
         dc = self.data_channels.pop(peer_id, None)
         if dc is not None:
             try:
                 dc.close()
             except Exception:
                 pass
-        pc = self.peer_connections.pop(peer_id, None)
         if pc is not None:
             try:
-                await asyncio.wait_for(pc.close(), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
+                await asyncio.wait_for(self._close_peer_connection(pc), timeout=P2P_PC_CLOSE_TIMEOUT_SEC)
             except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
                 pass
         self._sync_live_connections_count()
@@ -639,8 +725,15 @@ class P2PManager(WSInterface):
             return
         if self.my_peer_id is None or remote_peer_id not in self.peers:
             return
-        if dead_pc is not None and self.peer_connections.get(remote_peer_id) is not dead_pc:
+        if dead_pc is None:
+            dead_pc = self.peer_connections.get(remote_peer_id)
+        if dead_pc is None or self.peer_connections.get(remote_peer_id) is not dead_pc:
             return
+
+        # Keep failed networks from producing a tight reconnect loop. Sleeping
+        # outside the peer lock lets a remote offer repair the connection first.
+        attempt = self._peer_retry_attempts.get(remote_peer_id, 0)
+        await asyncio.sleep(min(2 ** min(attempt, 5), 30))
 
         lock = self._get_peer_lock(remote_peer_id)
         async with lock:
@@ -650,11 +743,18 @@ class P2PManager(WSInterface):
                 return
             if dead_pc is not None and self.peer_connections.get(remote_peer_id) is not dead_pc:
                 return
-            if dead_pc is None:
-                ch = self.data_channels.get(remote_peer_id)
-                if ch is not None and getattr(ch, "readyState", "") == "open":
-                    return
+            ch = self.data_channels.get(remote_peer_id)
+            # A failed transport can leave its channel reporting open. Only
+            # suppress a queued retry when the transport has actually recovered.
+            if (
+                ch is not None
+                and getattr(ch, "readyState", "") == "open"
+                and dead_pc.connectionState == "connected"
+                and dead_pc.iceConnectionState in ("connected", "completed")
+            ):
+                return
 
+            self._peer_retry_attempts[remote_peer_id] = min(attempt + 1, 5)
             logging.info("P2P: recovering WebRTC transport to peer %s", remote_peer_id)
 
             await self._dispose_peer_connection(remote_peer_id)
@@ -674,6 +774,29 @@ class P2PManager(WSInterface):
                 self.data_channels[remote_peer_id] = channel
                 self._setup_data_channel(remote_peer_id, channel)
                 await self._create_offer(remote_peer_id)
+
+    def _cancel_peer_connection_deadline(self, peer_id: str) -> None:
+        handle = self._peer_connection_deadlines.pop(peer_id, None)
+        if handle is not None:
+            handle.cancel()
+
+    def _peer_connection_timed_out(self, peer_id: str, pc: RTCPeerConnection) -> None:
+        # A replaced connection's timer must never touch its successor.
+        if self.peer_connections.get(peer_id) is not pc:
+            return
+        self._peer_connection_deadlines.pop(peer_id, None)
+        if self._p2p_shutting_down or self.disconnected or peer_id not in self.peers:
+            return
+        channel = self.data_channels.get(peer_id)
+        if channel is not None and channel.readyState == "open":
+            return
+        logging.warning(
+            "P2P: peer %s data channel did not open within %ss "
+            "(connection=%s, ice=%s, signaling=%s); scheduling recovery",
+            peer_id, P2P_CONNECTION_TIMEOUT_SEC,
+            pc.connectionState, pc.iceConnectionState, pc.signalingState,
+        )
+        self.schedule_task(self._recover_peer_transport(peer_id, pc))
 
     def _create_peer_connection(self, remote_peer_id: str) -> RTCPeerConnection:
         """
@@ -727,10 +850,17 @@ class P2PManager(WSInterface):
 
         @pc.on("datachannel")
         def on_datachannel(channel):
+            if self.peer_connections.get(remote_peer_id) is not pc:
+                channel.close()
+                return
             # This fires when the remote side creates a datachannel
             self.data_channels[remote_peer_id] = channel
             self._setup_data_channel(remote_peer_id, channel)
 
+        self._cancel_peer_connection_deadline(remote_peer_id)
+        self._peer_connection_deadlines[remote_peer_id] = self.loop.call_later(
+            P2P_CONNECTION_TIMEOUT_SEC, self._peer_connection_timed_out, remote_peer_id, pc
+        )
         return pc
 
     async def _create_offer(self, remote_peer_id: str):
@@ -756,8 +886,8 @@ class P2PManager(WSInterface):
     async def _handle_offer(self, from_peer_id: str, offer: dict):
         """
         Respond to an incoming OFFER from a remote peer.
-        Always replaces any existing RTCPeerConnection for this peer before applying
-        the SDP: recovery sends a full new offer; applying it on an already-connected
+        Replaces any negotiated RTCPeerConnection before applying the SDP:
+        recovery sends a full new offer; applying it on an already-connected
         PC leaves ICE/datachannel mismatched (remote shows Peers: 1, local 0).
         """
         if self._p2p_shutting_down:
@@ -773,13 +903,22 @@ class P2PManager(WSInterface):
             if self.my_peer_id is not None and self.peers and from_peer_id not in self.peers:
                 logging.debug("Ignoring stale OFFER for removed peer (in-lock): %s", from_peer_id)
                 return
-            if from_peer_id in self.peer_connections:
+            pc = self.peer_connections.get(from_peer_id)
+            # Keep the untouched room-list placeholder and its early candidates.
+            if pc is not None and not (
+                pc.signalingState == "stable"
+                and pc.remoteDescription is None
+                and pc.connectionState == "new"
+            ):
                 await self._dispose_peer_connection(from_peer_id)
-            pc = self._create_peer_connection(from_peer_id)
-            self.peer_connections[from_peer_id] = pc
+                pc = None
+            if pc is None:
+                pc = self._create_peer_connection(from_peer_id)
+                self.peer_connections[from_peer_id] = pc
 
             desc = RTCSessionDescription(sdp=offer["sdp"], type=offer["type"])
             await pc.setRemoteDescription(desc)
+            await self._flush_pending_ice(from_peer_id, pc)
 
             answer = await pc.createAnswer()
             await pc.setLocalDescription(answer)
@@ -797,6 +936,10 @@ class P2PManager(WSInterface):
             )
 
     async def _handle_answer(self, from_peer_id: str, answer: dict):
+        async with self._get_peer_lock(from_peer_id):
+            await self._apply_answer(from_peer_id, answer)
+
+    async def _apply_answer(self, from_peer_id: str, answer: dict):
         """
         Handle an incoming ANSWER to our previously sent OFFER.
         """
@@ -807,10 +950,21 @@ class P2PManager(WSInterface):
         if getattr(pc, "connectionState", "") in ("failed", "closed"):
             logging.debug("Ignoring ANSWER for dead peer connection: %s", from_peer_id)
             return
+        if pc.signalingState != "have-local-offer":
+            return
         desc = RTCSessionDescription(sdp=answer["sdp"], type=answer["type"])
         await pc.setRemoteDescription(desc)
+        await self._flush_pending_ice(from_peer_id, pc)
 
     async def _handle_ice_candidate(self, from_peer_id: str, candidate_data: dict):
+        async with self._get_peer_lock(from_peer_id):
+            await self._apply_ice_candidate(from_peer_id, candidate_data)
+
+    async def _flush_pending_ice(self, peer_id, pc):
+        for candidate in self._pending_ice.pop(peer_id, []):
+            await pc.addIceCandidate(candidate)
+
+    async def _apply_ice_candidate(self, from_peer_id: str, candidate_data: dict):
         """
         Handle an incoming ICE candidate from the remote peer.
         """
@@ -839,6 +993,11 @@ class P2PManager(WSInterface):
             sdpMLineIndex=candidate_data.get("sdpMLineIndex"),
             tcpType=parsed_candidate.get("tcptype"),
         )
+        if pc.remoteDescription is None:
+            pending = self._pending_ice.setdefault(from_peer_id, [])
+            if len(pending) < 256:
+                pending.append(ice_candidate)
+            return
         await pc.addIceCandidate(ice_candidate)
 
     def _setup_data_channel(self, remote_peer_id: str, channel: RTCDataChannel):
@@ -848,97 +1007,213 @@ class P2PManager(WSInterface):
 
         @channel.on("open")
         def on_open():
+            if self.data_channels.get(remote_peer_id) is not channel:
+                return
+            self._cancel_peer_connection_deadline(remote_peer_id)
+            self._peer_retry_attempts.pop(remote_peer_id, None)
             self._sync_live_connections_count()
+            channel.send(capability_message(self.config))
 
         if channel.readyState == "open":
-            self._sync_live_connections_count()
+            on_open()
 
         @channel.on("message")
         def on_message(message):
-            self._receive(message)
+            if self.data_channels.get(remote_peer_id) is not channel:
+                return
+            self._receive(message, remote_peer_id)
 
         @channel.on("close")
         def on_close():
+            if self.data_channels.get(remote_peer_id) is not channel:
+                return
+            self._drop_peer_fragments(remote_peer_id)
+            pc = self.peer_connections.get(remote_peer_id)
             self._sync_live_connections_count()
-            self.schedule_task(self._recover_peer_transport(remote_peer_id, None))
+            self.schedule_task(self._recover_peer_transport(remote_peer_id, pc))
 
         @channel.on("error")
         def on_error(e):
             logging.error(f"[data] Data channel error with {remote_peer_id}: {e}")
             self._sync_live_connections_count()
 
-    def send(self, payload: str, payload_type: str = "text"):
-        self.schedule_task(self._send(payload, payload_type))
+    def _on_local_change(self):
+        # Called on the clipboard monitor thread. Invalidate sends immediately;
+        # mutate receive buffers on their owning asyncio loop.
+        self.reset_sending_fragment_id()
+        self.loop.call_soon_threadsafe(self.reset_receiving_fragments)
+
+    def can_send_content(self, size):
+        return any(channel.readyState == "open" and allows_content(self._peer_receive_limits.get(peer), size)
+                   for peer, channel in self.data_channels.copy().items())
+
+    def send(self, payload: str, payload_type: str = "text", is_current=lambda: True, content_size_bytes=None):
+        self.schedule_task(self._send(payload, payload_type, self._send_generation, is_current, content_size_bytes))
 
     def reset_sending_fragment_id(self):
+        self._send_generation += 1
         self.sending_fragment_id = ""
         self.sending_fragment_stats = None
 
-    async def _send(self, payload: str, payload_type: str = "text"):
+    async def _send(self, payload: str, payload_type: str = "text", generation=None, is_current=lambda: True,
+                    content_size_bytes=None):
+        if generation is None:
+            generation = self._send_generation
+
+        def check_current():
+            if (not is_current() or generation != self._send_generation or self.disconnected
+                    or not self.config.data.get("send_clipboard", True)):
+                raise TransferSuperseded()
+
+        transfer_id = str(uuid.uuid4())
         try:
-            if self.clipboard_manager.has_clipboard_changed(payload):
-                self.reset_sending_fragment_id()
-                self.reset_receiving_fragments()
+            if payload_type == "image":
+                logging.info("P2P image %s: send requested (%s bytes, encryption=%s)",
+                             transfer_id, content_size_bytes, bool(self.config.data["cipher_enabled"]))
+            check_current()
+            if not valid_size(content_size_bytes):
+                content_size_bytes = await asyncio.to_thread(content_size, payload, payload_type)
+            check_current()
+            if not self.can_send_content(content_size_bytes):
+                logging.info("No connected peer accepts this clipboard content size")
+                return
+            # Hash/encode/encrypt can be large. Keep the receive loop available.
+            payload_hash = await asyncio.to_thread(self.clipboard_manager.hash_clipboard, payload, payload_type)
+            check_current()
+            if payload_hash == self.clipboard_manager.previous_clipboard_hash:
+                logging.info("P2P %s %s: skipped duplicate clipboard content", payload_type, transfer_id)
+                return
+            self.reset_receiving_fragments()
 
+            recipients = [ch for peer, ch in self.data_channels.items()
+                          if ch.readyState == "open" and allows_content(self._peer_receive_limits.get(peer), content_size_bytes)]
+            recipient_ids = {id(ch): peer for peer, ch in self.data_channels.items()}
+
+            def prepare():
+                # Clipboard data leaves this device only as a protocol v2
+                # envelope in the JSON fragment format. Binary CCB1 is never
+                # sent: it has no envelope, so a receiver could not apply
+                # replay or metadata-binding checks to it.
+                wire_payload = binary.legacy_content(payload, payload_type)
+                raw_size = len(wire_payload.encode("utf-8"))
                 max_size = self._incoming_size_limit()
-                raw_payload_size_in_bytes = len(payload.encode("utf-8"))
-                if raw_payload_size_in_bytes > max_size:
-                    logging.warning(
-                        "Outbound payload %s bytes exceeds limit %s",
-                        raw_payload_size_in_bytes,
-                        max_size,
+                if raw_size > max_size:
+                    logging.warning("Outbound payload %s bytes exceeds limit %s", raw_size, max_size)
+                    return None
+                check_current()
+                with self._envelope_lock:
+                    envelope = wrap_outbound(
+                        payload=wire_payload,
+                        payload_type=payload_type,
+                        config_data=self.config.data,
+                        cipher_manager=self.cipher_manager,
+                        cipher_enabled=bool(self.config.data["cipher_enabled"]),
                     )
-                    return
-
-                envelope = wrap_outbound(
-                    payload=payload,
-                    payload_type=payload_type,
-                    config_data=self.config.data,
-                    cipher_manager=self.cipher_manager,
-                    cipher_enabled=bool(self.config.data["cipher_enabled"]),
-                )
-                self.config.save()
+                    # Persist device_id / send_counter for durable replay resistance.
+                    self.config.save()
                 wire = json.dumps(envelope)
-                fragments = fragment_utf8_string(wire, FRAGMENT_SIZE)
-                metadata = {
-                    "id": str(uuid.uuid4()),
-                    "stream": True,
-                    "isFragmented": len(fragments) > 1,
-                    "index": 0,
-                    "totalFragments": len(fragments),
-                    "combinedRawPayloadSizeInBytes": raw_payload_size_in_bytes,
-                    "wireSizeInBytes": len(wire.encode("utf-8")),
-                }
+                fragments = self.fragment_string(wire, check_current=check_current)
+                check_current()
+                return envelope, fragments, raw_size, len(wire.encode("utf-8"))
 
-                self.sending_fragment_id = metadata["id"]
-                for fragment in fragments:
-                    if self.sending_fragment_id != metadata["id"]:
-                        break
+            if payload_type == "text" and len(payload) <= 65536:
+                prepared = await asyncio.to_thread(prepare)
+            else:
+                async with self._preparation_lock:
+                    check_current()
+                    prepared = await asyncio.to_thread(prepare)
+            check_current()
+            payload = None
+            if prepared is None:
+                return
+            envelope, fragments, raw_size, wire_size = prepared
+            if len(fragments) > self.MAX_RECEIVING_FRAGMENTS:
+                logging.warning("P2P %s %s: %s fragments exceed the receiver limit of %s",
+                                payload_type, transfer_id, len(fragments), self.MAX_RECEIVING_FRAGMENTS)
+                return
+            self.sending_fragment_id = transfer_id
 
-                    body = json.dumps(
-                        {
-                            "payload": fragment,
-                            "type": payload_type,
-                            "metadata": dict(metadata),
-                            "v": envelope.get("v", 2),
-                        }
-                    )
-                    metadata["index"] += 1
+            def progress(index, total):
+                if self.sending_fragment_id == transfer_id and generation == self._send_generation:
+                    self.sending_fragment_stats = f"{index}/{total}"
 
-                    # Send to all open DataChannels
-                    for peer_id, channel in self.data_channels.items():
-                        if channel.readyState == "open":
-                            channel.send(body)
+            metadata = dict(id=transfer_id, stream=True, isFragmented=len(fragments) > 1,
+                            index=0, totalFragments=len(fragments),
+                            combinedRawPayloadSizeInBytes=raw_size, wireSizeInBytes=wire_size,
+                            contentSizeBytes=content_size_bytes)
+            version = envelope.get("v", 2)
 
-                    if metadata["isFragmented"]:
-                        self.sending_fragment_stats = (
-                            f"{metadata['index']}/{metadata['totalFragments']}"
-                        )
-                else:
-                    self.reset_sending_fragment_id()
+            def encode(fragment, fragment_metadata):
+                return json.dumps({"payload": fragment, "type": payload_type,
+                                   "metadata": fragment_metadata, "v": version})
 
+            completed = await send_shared_fragments(
+                fragments, recipients, metadata, payload_type, check_current, progress,
+                lambda ch: self.data_channels.get(recipient_ids[id(ch)]) is ch
+                    and allows_content(self._peer_receive_limits.get(recipient_ids[id(ch)]), content_size_bytes),
+                encode,
+            )
+            if not completed:
+                logging.warning("P2P %s %s: no peer completed sending", payload_type, transfer_id)
+                return
+            check_current()
+            self.clipboard_manager.previous_clipboard_hash = payload_hash
+            if payload_type == "image":
+                logging.info("P2P image %s: sent to %s peer(s)", transfer_id, completed)
+        except TransferSuperseded:
+            logging.info("P2P %s %s: transfer canceled by newer clipboard content or connection state", payload_type, transfer_id)
         except Exception as e:
             logging.error(f"Failed to send data: {e}")
+        finally:
+            if self.sending_fragment_id == transfer_id:
+                self.sending_fragment_id = ""
+                self.sending_fragment_stats = None
+
+    def _discard_fragment_id(self, fragment_id):
+        self._discarded_fragments[fragment_id] = None
+        self._discarded_fragments.move_to_end(fragment_id)
+        while len(self._discarded_fragments) > 1024:
+            self._discarded_fragments.popitem(last=False)
+
+    def _forget_fragment(self, fragment_id):
+        self.receiving_fragments.pop(fragment_id, None)
+        self._stream_received_bytes.pop(fragment_id, None)
+        self._discard_fragment_id(fragment_id)
+
+    def reset_receiving_fragments(self):
+        for fragment_id in self.receiving_fragments:
+            self._discard_fragment_id(fragment_id)
+        self.receiving_fragments.clear()
+        self.receiving_fragment_stats = None
+        self._stream_received_bytes = {}
+
+    def _drop_peer_fragments(self, peer_id):
+        self._peer_receive_limits.pop(peer_id, None)
+        for fid, entry in list(self.receiving_fragments.items()):
+            if entry.get("peer") == peer_id:
+                self._forget_fragment(fid)
+        if not self.receiving_fragments:
+            self.receiving_fragment_stats = None
+
+    def _prune_stale_receiving_fragments(self) -> None:
+        """Drop partial fragment buffers idle for P2P_FRAGMENT_TTL_SEC.
+        Why: if a peer disconnects mid-transfer, the final fragment never arrives
+        and the buffer would leak indefinitely otherwise.
+        """
+        if not self.receiving_fragments:
+            return
+        now = time.monotonic()
+        stale = [
+            fid
+            for fid, entry in self.receiving_fragments.items()
+            if isinstance(entry, dict)
+            and (now - entry.get("last_received_at", now)) > P2P_FRAGMENT_TTL_SEC
+        ]
+        for fid in stale:
+            logging.debug("P2P: dropping stale fragment buffer %s", fid)
+            self._forget_fragment(fid)
+        if not self.receiving_fragments:
+            self.receiving_fragment_stats = None
 
     def _incoming_size_limit(self) -> int:
         local_limit = self.config.data.get("max_clipboard_size_local_limit_bytes")
@@ -975,18 +1250,47 @@ class P2PManager(WSInterface):
             return False
         return isinstance(payload, str) and len(payload.encode("utf-8")) <= FRAGMENT_SIZE * 2
 
-    def _receive(self, frame: any) -> str:
+    def _receive(self, frame: any, peer_id=None) -> str:
+        generation = self._send_generation
         try:
-            body = json.loads(frame)
-            if isinstance(body, dict) and body.get("_cc_keepalive") is True:
+            # Only JSON text messages can carry a protocol v2 envelope. A binary
+            # (CCB1) message would skip replay, timestamp and metadata-binding
+            # checks, so it is refused before anything decodes it. This client
+            # never advertises CCB1, so a binary message is unsolicited.
+            if not isinstance(frame, str):
+                logging.warning("Rejected binary P2P message: binary clipboard transfer is not supported")
                 return
-            self.reset_sending_fragment_id()
+            body = json.loads(frame)
+            if not isinstance(body, dict):
+                raise ValueError("P2P message is not a JSON object")
+            if body.get("_cc_keepalive") is True:
+                read_capability(body, self._peer_receive_limits, peer_id)
+                return
+            if not self.config.data.get("receive_clipboard", True):
+                self.reset_receiving_fragments()
+                return
             payload = body["payload"]
             payload_type = body.get("type", "text")
             metadata = body.get("metadata")
             if metadata is not None and not self._is_valid_fragment_metadata(metadata, payload):
                 self.reset_receiving_fragments()
                 logging.warning("Rejected invalid P2P fragment metadata")
+                return
+            if metadata is not None:
+                fid = metadata["id"]
+                if fid in self._discarded_fragments:
+                    return
+                if fid not in self.receiving_fragments and metadata["index"] != 0:
+                    return  # Canceled/expired tails cannot resurrect a transfer.
+
+            # Original-content size hint. It is unauthenticated, so it can only
+            # ever cause a drop; the checks below bound what is accepted.
+            if not allows_content(receive_limit(self.config), metadata_size(metadata)):
+                if metadata:
+                    self._forget_fragment(metadata["id"])
+                if not self.receiving_fragments:
+                    self.receiving_fragment_stats = None
+                logging.debug("Incoming clipboard content exceeds the local size limit")
                 return
 
             # Check if the payload exceeds the maximum size: first layer protection
@@ -1003,8 +1307,8 @@ class P2PManager(WSInterface):
 
             # Track assembled wire size for stream caps
             if metadata is not None:
-                stream_id = metadata.get("id")
-                chunk_bytes = len(payload.encode("utf-8")) if isinstance(payload, str) else 0
+                stream_id = metadata["id"]
+                chunk_bytes = len(payload.encode("utf-8"))
                 prev = self._stream_received_bytes.get(stream_id, 0)
                 new_total = prev + chunk_bytes
                 # The declared wire size is peer-supplied, so it can only ever
@@ -1022,17 +1326,33 @@ class P2PManager(WSInterface):
                     return
                 self._stream_received_bytes[stream_id] = new_total
 
+            if metadata is None or metadata["index"] == 0:
+                self.reset_sending_fragment_id()
+                self.clipboard_manager.cancel_preparation()
+                generation = self._send_generation
+
             # Fragmented message handling
             if metadata is not None and metadata["isFragmented"]:
+                self._prune_stale_receiving_fragments()
                 self.receiving_fragment_stats = (
                     f"{metadata['index'] + 1}/{metadata['totalFragments']}"
                 )
                 if metadata["id"] in self.receiving_fragments:
-                    self.receiving_fragments[metadata["id"]][metadata["index"]] = payload
+                    entry = self.receiving_fragments[metadata["id"]]
+                    if (entry["peer"] != peer_id or len(entry["fragments"]) != metadata["totalFragments"]
+                            or entry["type"] != payload_type):
+                        self.reset_receiving_fragments()
+                        return
+                    if entry["generation"] != self._send_generation:
+                        self.reset_receiving_fragments()
+                        return
+                    generation = entry["generation"]
+                    entry["fragments"][metadata["index"]] = payload
+                    entry["last_received_at"] = time.monotonic()
                     if metadata["index"] == metadata["totalFragments"] - 1:
-                        if all(s != "" for s in self.receiving_fragments[metadata["id"]]):
-                            payload = "".join(self.receiving_fragments[metadata["id"]])
-                            self._stream_received_bytes.pop(metadata["id"], None)
+                        if all(s != "" for s in entry["fragments"]):
+                            payload = "".join(entry["fragments"])
+                            self._forget_fragment(metadata["id"])
                         else:
                             self.reset_receiving_fragments()
                             logging.error(
@@ -1042,10 +1362,23 @@ class P2PManager(WSInterface):
                     else:
                         return
                 else:
+                    received = self._stream_received_bytes.get(metadata["id"])
                     self.reset_receiving_fragments()
-                    self.receiving_fragments[metadata["id"]] = [""] * metadata["totalFragments"]
-                    self.receiving_fragments[metadata["id"]][metadata["index"]] = payload
+                    if received is not None:
+                        self._stream_received_bytes[metadata["id"]] = received
+                    self.receiving_fragments[metadata["id"]] = {
+                        "last_received_at": time.monotonic(),
+                        "peer": peer_id, "type": payload_type, "generation": generation,
+                        "fragments": [""] * metadata["totalFragments"],
+                    }
+                    self.receiving_fragments[metadata["id"]]["fragments"][
+                        metadata["index"]
+                    ] = payload
                     return
+
+            if generation != self._send_generation:
+                return
+            self.reset_receiving_fragments()
 
             # Reassembled payload is either a v2 envelope JSON or legacy ciphertext/plain.
             allow_legacy = bool(self.config.data.get("allow_legacy_v1"))
@@ -1079,25 +1412,48 @@ class P2PManager(WSInterface):
                 logging.warning(f"Rejected inbound P2P message: {e}")
                 return
 
-            if self.clipboard_manager.has_clipboard_changed(payload):
+            payload = self.clipboard_manager.decode_inbound_content(payload, payload_type)
+            if generation != self._send_generation:
+                return
+            if self.clipboard_manager.has_clipboard_changed(payload, payload_type):
                 self.reset_receiving_fragments()
-                self.clipboard_manager.base64_to_clipboard(
-                    base64_string=payload, type_=payload_type
+                self.clipboard_manager.content_to_clipboard(
+                    content=payload, type_=payload_type,
+                    is_current=lambda: generation == self._send_generation
                 )
         except json.decoder.JSONDecodeError:
+            self.reset_receiving_fragments()
             logging.error("If cipher is enabled, please make sure it is enabled on all devices")
         except Exception as e:
+            self.reset_receiving_fragments()
             logging.error(f"Failed to receive data: {e}")
 
     @staticmethod
-    def fragment_string(s: str, fragment_size: int = FRAGMENT_SIZE) -> list[str]:
-        """Byte-safe UTF-8 fragmentation (no mid-codepoint corruption)."""
-        return fragment_utf8_string(s, fragment_size)
+    def fragment_string(s: str, fragment_size: int = FRAGMENT_SIZE, check_current=lambda: None) -> list[str]:
+        """
+        Splits a string into a list of fragments, each with a maximum size of `fragment_size` bytes,
+        never splitting a UTF-8 code point.
 
-    def reset_receiving_fragments(self):
-        self.receiving_fragments = {}
-        self.receiving_fragment_stats = None
-        self._stream_received_bytes = {}
+        Args:
+            s (str): The string to fragment.
+            fragment_size (int): The maximum size of each fragment in bytes.
+
+        Returns:
+            list[str]: A list of string fragments.
+        """
+        if fragment_size < 4:
+            raise ValueError("fragment_size must allow a complete UTF-8 character (at least 4 bytes)")
+        encoded = s.encode("utf-8")
+        fragments = []
+        start = 0
+        while start < len(encoded):
+            check_current()
+            end = min(start + fragment_size, len(encoded))
+            while end < len(encoded) and encoded[end] & 0xC0 == 0x80:
+                end -= 1
+            fragments.append(encoded[start:end].decode("utf-8"))
+            start = end
+        return fragments
 
     @staticmethod
     def parse_ice_candidate_line(candidate_line: str) -> dict:

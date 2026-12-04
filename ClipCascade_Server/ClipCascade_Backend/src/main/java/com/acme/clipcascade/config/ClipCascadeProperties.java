@@ -240,6 +240,9 @@ public class ClipCascadeProperties {
     @Value("${CC_SESSION_TIMEOUT:1440m}")
     private String sessionTimeout;
 
+    @Value("${app.session.persistence.enabled:false}")
+    private boolean sessionPersistenceEnabled;
+
     /*
      * Server P2P enabled (default: false)
      * note: Ensure configuration is included in the application.properties file as
@@ -340,6 +343,19 @@ public class ClipCascadeProperties {
         // In-memory databases are ephemeral and used by the test suite.
         return !url.startsWith("jdbc:h2:mem:");
     }
+
+    /*
+     * Maximum number of P2P signaling messages a single WebSocket session can
+     * send per second. Values <= 0 disable the limiter (default: -1, disabled
+     * to preserve existing behavior).
+     * Supported only in P2P mode.
+     */
+    @Value("${CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC:-1}")
+    private int p2pSignalingRateLimitPerSec;
+
+    // CAPTCHA difficulty: 0 (easiest) to 100 (hardest). Default: 100.
+    @Value("${CC_CAPTCHA_DIFFICULTY_PERCENT:100}")
+    private int captchaDifficultyPercent;
 
     private long getMessageSizeInBytes() {
         /*
@@ -510,6 +526,10 @@ public class ClipCascadeProperties {
         return sessionTimeout;
     }
 
+    public boolean isSessionPersistenceEnabled() {
+        return sessionPersistenceEnabled;
+    }
+
     public boolean isP2pEnabled() {
         return p2pEnabled;
     }
@@ -558,6 +578,21 @@ public class ClipCascadeProperties {
         return updateCheckEnabled;
     }
 
+    public int getP2pSignalingRateLimitPerSec() {
+        return p2pSignalingRateLimitPerSec;
+    }
+
+    public int getCaptchaDifficultyPercent() {
+        // Clamp to 0..100 so out-of-range env values stay safe.
+        if (captchaDifficultyPercent < 0) {
+            return 0;
+        }
+        if (captchaDifficultyPercent > 100) {
+            return 100;
+        }
+        return captchaDifficultyPercent;
+    }
+
     @Override
     public String toString() {
         return "{\n" +
@@ -587,11 +622,14 @@ public class ClipCascadeProperties {
                 ",\n serverDbHibernateDialect='" + getServerDbHibernateDialect() + "'" +
                 ",\n port='" + getPort() + "'" +
                 ",\n sessionTimeout='" + getSessionTimeout() + "'" +
+                ",\n sessionPersistenceEnabled=" + isSessionPersistenceEnabled() +
                 ",\n p2pEnabled='" + isP2pEnabled() + "'" +
                 ",\n p2pStunUrl='" + getP2pStunUrl() + "'" +
                 ",\n maxWsGlobalConnections='" + getMaxWsGlobalConnections() + "'" +
                 ",\n maxWsConnectionsPerUser='" + getMaxWsConnectionsPerUser() + "'" +
                 ",\n updateCheckEnabled='" + isUpdateCheckEnabled() + "'" +
+                ",\n p2pSignalingRateLimitPerSec='" + getP2pSignalingRateLimitPerSec() + "'" +
+                ",\n captchaDifficultyPercent='" + getCaptchaDifficultyPercent() + "'" +
                 "\n}";
     }
 

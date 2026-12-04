@@ -1,5 +1,7 @@
 private/
 screenshots/
+/database/
+/logs/
 .DS_Store
 .vscode/
 .cursor/
@@ -12,3 +14,7 @@ ClipCascade_Server/docker-compose/cc_users/
 ClipCascade_Server/docker-compose/logs/
 .venv-ci/
 .venv*/
+
+# Python bytecode caches
+__pycache__/
+*.py[cod]

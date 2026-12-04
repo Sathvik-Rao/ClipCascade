@@ -41,7 +41,15 @@ class RequestManager:
                 return False, msg, None
 
             soup = BeautifulSoup(response.text, "html.parser")
-            csrf_token = soup.find("input", {"name": "_csrf"})["value"]
+            csrf_input = soup.find("input", {"name": "_csrf"})
+            if csrf_input is None or not csrf_input.get("value"):
+                msg = (
+                    "Login page did not contain a CSRF token. "
+                    "Verify the server URL points to a ClipCascade server."
+                )
+                logging.error(msg)
+                return False, msg, None
+            csrf_token = csrf_input["value"]
 
             # Login with the credentials
             form_data = {
@@ -175,7 +183,7 @@ class RequestManager:
             return ""
 
     @staticmethod
-    def get(url: str, headers: dict = None, verify=True) -> requests.Response:
+    def get(url: str, headers: dict = None, verify=True, timeout=None) -> requests.Response:
         """
         A generic GET mapper for handling GET requests.
         """
@@ -184,7 +192,7 @@ class RequestManager:
                 url,
                 headers=headers,
                 verify=verify,
-                timeout=RequestManager.DEFAULT_TIMEOUT_SECONDS,
+                timeout=RequestManager.DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout,
                 # The private/mesh HTTP policy is checked against the configured
                 # server URL, not against wherever a redirect points. Following
                 # one would silently carry the session to an unchecked host.

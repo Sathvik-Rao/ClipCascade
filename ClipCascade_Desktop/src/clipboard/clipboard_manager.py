@@ -3,12 +3,18 @@ import io
 import json
 import logging
 import os
+from contextlib import contextmanager
 import xxhash
 
 
 from PIL import Image
+from clipboard.file_utils import encode_files, local_file_paths
+from clipboard.update_worker import ClipboardUpdateWorker, ClipboardSuperseded
 from core.constants import *
 from core.config import Config
+from utils.notification_manager import NotificationManager
+from utils.transfer_limits import content_size
+from utils import binary_protocol as binary
 
 Image.MAX_IMAGE_PIXELS = 25_000_000
 
@@ -35,9 +41,14 @@ elif PLATFORM.startswith(LINUX):
 class ClipboardManager:
     def __init__(self, config: Config):
         self.config = config
+        self.notification_manager = NotificationManager(config)
         self.previous_clipboard_hash = 0
         self.sys_tray: TaskbarPanel = None
         self.is_files_download_enabled = False
+        self._update_worker = None
+        self._remote_text = None
+        self._can_send_content = None
+        self._attachment_loading = None
 
         if PLATFORM.startswith(LINUX) and XMODE:
             self.is_x_clipboard_owner = clipboard_monitor.is_x_clipboard_owner()
@@ -50,16 +61,21 @@ class ClipboardManager:
 
     def reset_files_download(self):
         """
-        Resets the files download flag and disables the download functionality in the system tray if enabled.
+        Clear pending files and any completed download status for the old clipboard item.
         """
-        if self.is_files_download_enabled:
-            self.is_files_download_enabled = False
-            if self.sys_tray:
-                self.sys_tray.disable_files_download()
+        self.is_files_download_enabled = False
+        if self.sys_tray:
+            self.sys_tray.disable_files_download()
 
     @staticmethod
-    def hash_clipboard(clipboard: str) -> int:
-        return xxhash.xxh64(clipboard).intdigest()
+    def hash_clipboard(clipboard, kind="text") -> int:
+        header, parts = binary.content_parts(clipboard, kind)
+        digest = xxhash.xxh64()
+        digest.update(json.dumps(header, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        for part in parts:
+            for offset in range(0, len(part), 1024 * 1024):
+                digest.update(memoryview(part)[offset:offset + 1024 * 1024])
+        return digest.intdigest()
 
     def is_clipboard_size_within_limit(
         self, clipboard_content: any, type_: str = "text"
@@ -79,6 +95,9 @@ class ClipboardManager:
                 files=clipboard_content
             )
 
+        return self.is_content_size_within_limit(content_size_in_bytes)
+
+    def is_content_size_within_limit(self, content_size_in_bytes):
         # Check if the content size exceeds the server limit
         max_allowed_size = self.config.data["maxsize"]
         if (
@@ -106,7 +125,7 @@ class ClipboardManager:
 
         return True
 
-    def has_clipboard_changed(self, payload: str) -> bool:
+    def has_clipboard_changed(self, payload, kind="text") -> bool:
         """
         Check if the clipboard content has changed by comparing the current hash
         with the previous clipboard hash.
@@ -117,29 +136,73 @@ class ClipboardManager:
         Returns:
         - True if the clipboard content has changed, False otherwise.
         """
-        current_clipboard_hash = ClipboardManager.hash_clipboard(payload)
+        current_clipboard_hash = ClipboardManager.hash_clipboard(payload, kind)
         if current_clipboard_hash != self.previous_clipboard_hash:
             self.previous_clipboard_hash = current_clipboard_hash
             return True
         return False
 
-    def on_copy(self, copy_callback):
+    def on_copy(self, copy_callback, on_change=None, can_send_content=None):
+        self._can_send_content = can_send_content
+        if self._update_worker is not None:
+            self._update_worker.stop()
+        worker = ClipboardUpdateWorker(
+            self.prepare_clipboard,
+            lambda payload, kind, current, size: copy_callback(
+                payload, kind, is_current=current, content_size_bytes=size),
+        )
+        self._update_worker = worker
+
+        def enqueue(kind, content):
+            if kind == "text" and content == self._remote_text:
+                self._remote_text = None
+                return  # An OS notification for our own received text write.
+            self._remote_text = None
+            worker.invalidate()
+            if on_change:
+                on_change()
+            self.reset_files_download()
+            if self.config.data.get("send_clipboard", True):
+                worker.submit(kind, content)
+
         clipboard_monitor.on_update(
-            callback=lambda type_, content: self.clipboard_to_base64(
-                copy_callback, content, type_
-            ),
+            callback=enqueue,
             enable_image_monitoring=self.config.data["enable_image_sharing"],
             enable_file_monitoring=self.config.data["enable_file_sharing"],
         )
 
-    def clipboard_to_base64(self, callback, content: any, type_: str = "text"):
-        try:
-            self.reset_files_download()
+    def get_loading_status(self):
+        loading = self._attachment_loading
+        if loading is not None:
+            message, check_current = loading
+            try:
+                check_current()
+                return message
+            except ClipboardSuperseded:
+                pass
+        return None
 
+    @contextmanager
+    def _loading_attachment(self, message, check_current):
+        check_current()
+        loading = (message, check_current)
+        self._attachment_loading = loading
+        try:
+            yield
+        finally:
+            if self._attachment_loading is loading:
+                self._attachment_loading = None
+
+    def prepare_clipboard(self, callback, content: any, type_: str = "text"):
+        if not self.config.data.get("send_clipboard", True):
+            return
+        try:
+            check_current = getattr(callback, "check_current", lambda: None)
+            check_current()
             type_ = type_.lower()
             if type_ == "text":
                 if self.is_clipboard_size_within_limit(content, type_):
-                    callback(content, type_)
+                    callback(content, type_, content_size_bytes=content_size(content, type_))
 
             elif type_ == "image":
                 if isinstance(content, list):
@@ -149,52 +212,90 @@ class ClipboardManager:
                         )
 
                     content = Image.open(content[0])
-                if self.is_clipboard_size_within_limit(content, type_):
-                    content_str = ClipboardManager.convert_image_to_base64(img=content)
-                    callback(content_str, type_)
+                with self._loading_attachment("Loading image…", check_current):
+                    if isinstance(content, bytes):
+                        raw = content
+                    else:
+                        with io.BytesIO() as output:
+                            content.save(output, format=content.format or "PNG")
+                            raw = output.getvalue()
+                check_current()
+                if self.is_content_size_within_limit(len(raw)):
+                    callback(raw, type_, content_size_bytes=len(raw))
 
             elif type_ == "files":
                 if PLATFORM.startswith(LINUX):
-                    if content is not None and len(content) > 0:
-                        temp = []
-                        for path in content:
-                            if path.startswith("file:"):
-                                temp.append(path[5:])
-                            else:
-                                temp.append(path)
-                        content = temp
+                    content = local_file_paths(content or [])
 
                 if self.is_clipboard_size_within_limit(content, type_):
-                    content_str = ClipboardManager.convert_files_to_base64(
-                        file_paths=content
-                    )
-                    if content_str != "{}":  # Check if the JSON string is empty
-                        callback(content_str, type_)
+                    size = self.calculate_cumulative_file_size(content)
+                    if self._can_send_content and not self._can_send_content(size):
+                        logging.info("No connected peer accepts this file's content size")
+                        return
+                    with self._loading_attachment("Loading files…", check_current):
+                        content_str, size = encode_files(content, check_current, with_size=True, raw=True)
+                    check_current()
+                    # Recheck actual bytes read in case a file grew during preparation.
+                    if bool(content_str) and self.is_content_size_within_limit(size):
+                        callback(content_str, type_, content_size_bytes=size)
+        except ClipboardSuperseded:
+            pass
         except Exception as e:
-            logging.error(f"Failed to convert clipboard data to base64: {e}")
+            logging.error(f"Failed to prepare clipboard data: {e}")
 
-    def base64_to_clipboard(self, base64_string: str, type_: str = "text"):
+    def cancel_preparation(self):
+        if self._update_worker is not None:
+            self._update_worker.invalidate()
+
+    def content_to_clipboard(self, content: str | bytes | dict, type_: str = "text", is_current=lambda: True):
+        if not self.config.data.get("receive_clipboard", True):
+            return
         try:
             if type_ == "text":
-                txt = base64_string
+                txt = content
                 if self.is_clipboard_size_within_limit(txt, type_):
-                    self.paste(txt, type_)
+                    if is_current() and self.paste(txt, type_):
+                        self.notification_manager.notify_clipboard_received(txt, type_)
             elif type_ == "image":
-                if not self.is_inbound_base64_size_within_limit(base64_string):
-                    return
-                img = ClipboardManager.convert_base64_to_image(base64_img=base64_string)
-                if self.is_clipboard_size_within_limit(img, type_):
-                    self.paste(img, type_)
+                raw = binary.original_content(content, type_)
+                img = Image.open(io.BytesIO(raw))
+                img.load()
+                if self.is_content_size_within_limit(len(raw)):
+                    if is_current() and self.paste(img, type_):
+                        self.notification_manager.notify_clipboard_received(img, type_)
             elif type_ == "files":
-                if not self.is_inbound_files_size_within_limit(base64_string):
-                    return
-                file_objects = ClipboardManager.convert_base64_to_files(
-                    base64_json=base64_string
-                )
+                # Names come from the sender. Reduce each to a bare file name
+                # before anything can use it as part of a path.
+                used_names = set()
+                file_objects = {}
+                for name, value in binary.original_content(content, type_).items():
+                    safe_name = ClipboardManager.sanitize_received_filename(name, used_names)
+                    file_objects[safe_name] = io.BytesIO(value)
                 if self.is_clipboard_size_within_limit(file_objects, type_):
-                    self.paste(file_objects, type_)
+                    if is_current() and self.paste(file_objects, type_):
+                        self.notification_manager.notify_clipboard_received(file_objects, type_)
         except Exception as e:
-            logging.error(f"Failed to convert base64 data to clipboard: {e}")
+            logging.error(f"Failed to apply clipboard content: {e}")
+
+    def decode_inbound_content(self, payload, type_: str):
+        """
+        Turn a verified wire payload (text, base64 image, or JSON of base64
+        files) into clipboard content.
+
+        The size is checked on the encoded form first, so an oversized image or
+        file set is refused before it is decoded into memory.
+        """
+        if not isinstance(payload, str):
+            raise ValueError("Clipboard payload must be a string")
+        if type_ == "image":
+            if not self.is_inbound_base64_size_within_limit(payload):
+                raise ValueError("Incoming image exceeds the local size limit")
+        elif type_ == "files":
+            if not self.is_inbound_files_size_within_limit(payload):
+                raise ValueError("Incoming files exceed the local size limit")
+        elif type_ != "text":
+            raise ValueError(f"Unsupported clipboard type: {type_!r}")
+        return binary.original_content(payload, type_)
 
     def _incoming_size_limit(self) -> int:
         local_limit = self.config.data.get("max_clipboard_size_local_limit_bytes")
@@ -239,12 +340,20 @@ class ClipboardManager:
                 logging.error(f"Failed to execute command: {e}")
                 raise
 
-    def paste(self, payload: any, payload_type: str = "text"):
+    def paste(self, payload: any, payload_type: str = "text") -> bool:
+        """Apply received content, returning whether it was accepted locally."""
+        if not self.config.data.get("receive_clipboard", True):
+            return False
         try:
+            if payload_type != "text":
+                self._remote_text = None
             self.reset_files_download()
 
             if payload_type == "text":
-                if PLATFORM == WINDOWS or PLATFORM == MACOS:
+                self._remote_text = payload
+                if PLATFORM == MACOS:
+                    clipboard_monitor.write_to_pasteboard(payload, pasteboard.String)
+                elif PLATFORM == WINDOWS:
                     pyperclip.copy(payload)
                 elif PLATFORM.startswith(LINUX):
                     if XMODE and self.is_x_clipboard_owner:
@@ -278,7 +387,6 @@ class ClipboardManager:
                         payload.convert("RGB").save(output, format="TIFF")
                         tiff_data = output.getvalue()
 
-                    clipboard_monitor.enable_block_image_once()  # Block image copy to prevent deadlock
                     clipboard_monitor.write_to_pasteboard(tiff_data, pasteboard.TIFF)
                 elif PLATFORM.startswith(LINUX):
                     # Save the image to a binary buffer in PNG format
@@ -313,12 +421,21 @@ class ClipboardManager:
                     if self.sys_tray is not None:
                         self.is_files_download_enabled = True
                         self.sys_tray.enable_files_download(files=payload)
+                        return True
+                return False
+            else:
+                return False
+
+            return True
 
         except Exception as e:
             logging.error(f"Failed to copy data to clipboard: {e}")
             raise
 
     def stop(self):
+        if self._update_worker is not None:
+            self._update_worker.stop()
+            self._update_worker = None
         self.reset_files_download()
         clipboard_monitor.stop()
 
@@ -373,18 +490,7 @@ class ClipboardManager:
         Raises:
             IOError: If a file cannot be read or processed.
         """
-        base64_encoded_files = {}
-        for file_path in file_paths:
-            try:
-                if os.path.isfile(file_path):
-                    file_name = os.path.basename(file_path)
-                    with open(file_path, "rb") as file:
-                        encoded_string = base64.b64encode(file.read()).decode("utf-8")
-                        base64_encoded_files[file_name] = encoded_string
-            except Exception as e:
-                raise IOError(f"Failed to process file '{file_path}'. {e}") from e
-
-        return json.dumps(base64_encoded_files)
+        return encode_files(file_paths)
 
     @staticmethod
     def calculate_base64_decoded_length(base64_str: str) -> int:

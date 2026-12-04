@@ -1,4 +1,7 @@
+import atexit
+import errno
 import logging
+import signal
 import sys
 
 
@@ -6,7 +9,9 @@ from core.constants import *
 
 from core.config import Config
 from utils.request_manager import RequestManager
+from utils.transport_manager import TransportManager
 from utils.cipher_manager import CipherManager
+from utils.update_checker import UpdateChecker, parse_version
 from stomp_ws.stomp_manager import STOMPManager
 from p2p.p2p_manager import P2PManager
 
@@ -21,13 +26,11 @@ if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
     from cli.login import LoginForm
     from cli.info import CustomDialog
     from cli.tray import TaskbarPanel
-    from cli.message_box import MessageBox
     from cli.echo import Echo
 else:
     from gui.login import LoginForm
     from gui.info import CustomDialog
     from gui.tray import TaskbarPanel
-    from gui.message_box import MessageBox
 
 
 class Application:
@@ -37,6 +40,8 @@ class Application:
         data_file_path=DATA_FILE_NAME,
         mutex_identifier=MUTEX_NAME,
     ):
+        self._macos_shutdown_complete = False
+        self.update_checker = UpdateChecker(self.get_version_update_status)
         try:
             self.log_file_path = os.path.join(
                 get_program_files_directory(), log_file_path
@@ -59,6 +64,9 @@ class Application:
             self.request_manager = RequestManager(self.config)
             self.stomp_manager = STOMPManager(self.config)
             self.p2p_manager = P2PManager(self.config)
+            self.transport_manager = TransportManager(
+                self.config, self.request_manager, self.stomp_manager, self.p2p_manager
+            )
             self.cipher_manager = CipherManager(self.config)
         except Exception as e:
             CustomDialog(
@@ -97,46 +105,82 @@ class Application:
                         ).mainloop()
                         sys.exit(1)
 
-            # Create the lock file
+            # The kernel lock determines ownership, not the file's existence or PID.
+            # Keep the same file in place so all launches lock the same inode.
             try:
                 self.create_lock_file()
-            except IOError:
-                run_anyway = MessageBox().askquestion(
-                    "ClipCascade",
-                    "Another instance of ClipCascade is already running. Do you want to run anyway?",
-                )
-                if run_anyway == "yes":
-                    os.remove(self.mutex_identifier)
-                    self.create_lock_file()
-                else:
-                    self.lock_file = None
-                    sys.exit(0)
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK):
+                    raise
+                CustomDialog(
+                    "Another instance of ClipCascade is already running.",
+                    msg_type="warning",
+                ).mainloop()
+                sys.exit(0)
+
+            # Backup cleanup paths for crashes / signals — finally in run() only
+            # runs on normal completion or handled exceptions.
+            atexit.register(self._cleanup_lock_file)
+            self._install_signal_handlers()
 
     def create_lock_file(self, path=None):
         if path is None:
             path = self.mutex_identifier
 
         if PLATFORM == MACOS or PLATFORM.startswith(LINUX):
-            self.lock_file = open(path, "w")
-            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file = open(path, "a+")
+            try:
+                fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_file.seek(0)
+                lock_file.truncate()
+                lock_file.write(str(os.getpid()))
+                lock_file.flush()
+            except BaseException:
+                lock_file.close()
+                raise
+            self.lock_file = lock_file
+
+    def _install_signal_handlers(self):
+        def _handler(signum, _frame):
+            self._cleanup_lock_file()
+            # Re-raise default behavior so the process actually exits.
+            signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP) if hasattr(signal, "SIGHUP") else (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(sig, _handler)
+            except (ValueError, OSError):
+                # Some platforms / non-main-thread inits disallow this; skip silently.
+                pass
+
+    def _cleanup_lock_file(self):
+        if PLATFORM != MACOS and not PLATFORM.startswith(LINUX):
+            return
+        if self.lock_file is None:
+            return
+        # Closing releases the kernel lock, including after a crash. Never unlink
+        # the file: another process may already have it open or acquire it next.
+        try:
+            self.lock_file.close()
+        except Exception:
+            pass
+        self.lock_file = None
 
     def authenticate_and_connect(self):
         # Attempt to connect with existing cookie
-        if self.config.data.get("cookie"):
+        if self.config.data.get("cookie") and (
+            not self.config.data["cipher_enabled"]
+            or self.config.data.get("hashed_password") is not None
+        ):
             try:
+                # The saved session cookie must never be sent to a server URL
+                # that the cleartext/mesh policy rejects.
                 Config.validate_server_url(self.config.data["server_url"])
-                expected_endpoint = (
-                    WEBSOCKET_ENDPOINT_P2P
-                    if self.config.data["server_mode"] == "P2P"
-                    else WEBSOCKET_ENDPOINT
-                )
-                self.config.data["websocket_url"] = Config.convert_to_websocket_url(
-                    self.config.data["server_url"], expected_endpoint
-                )
                 ws_conn_successful, msg = self._get_ws_manager().connect()
                 if ws_conn_successful:
                     self._get_ws_manager().is_login_phase = False
-                    return
+                    return False  # Reused saved login; keep its current storage.
             except Exception as e:
                 logging.warning(f"Saved session rejected: {e}")
                 self.config.data["cookie"] = None
@@ -158,15 +202,14 @@ class Application:
             else:
                 display_login_success_dialog = True
                 self.config.data["password"] = ""  # Clear the password
-                login_form = LoginForm(
-                    self.config,
-                    on_quit_callback=(
-                        None
-                        if (PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI)
-                        else lambda: sys.exit(0)
-                    ),
-                )
+                login_form = LoginForm(self.config)
+                if not (PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI):
+                    login_form.watch_updates(self.update_checker)
                 login_form.mainloop()  # wait until login form is closed
+                if not (PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI) and login_form.cancelled:
+                    # Exit outside Tk's callback: SystemExit inside a callback
+                    # can be intercepted by Tcl while wait_window is running.
+                    sys.exit(0)
                 raw_password = self.config.data[
                     "password"
                 ]  # Store the raw password temporarily for hashing
@@ -179,35 +222,28 @@ class Application:
             )
             if login_successful:
                 self.config.data["csrf_token"] = self.request_manager.get_csrf_token()
-                self.config.data["server_mode"] = self.request_manager.get_server_mode()
-                if self.config.data["server_mode"] == "P2P":
-                    self.config.data["stun_url"] = self.request_manager.get_stun_url()
-                    self.config.data["maxsize"] = -1
-                    if self.config.data["max_clipboard_size_local_limit_bytes"] is None:
-                        self.config.data["max_clipboard_size_local_limit_bytes"] = MAX_SIZE
-                    self.config.data["websocket_url"] = Config.convert_to_websocket_url(
-                        self.config.data["server_url"], WEBSOCKET_ENDPOINT_P2P
-                    )
-                else:
-                    self.config.data["stun_url"] = ""
-                    self.config.data["maxsize"] = self.request_manager.maxsize()
-                    self.config.data["websocket_url"] = Config.convert_to_websocket_url(
-                        self.config.data["server_url"], WEBSOCKET_ENDPOINT
+                # Connecting installs clipboard listeners immediately. Prepare the
+                # key before either transport can send or receive clipboard data.
+                if self.config.data["cipher_enabled"]:
+                    self.config.data["hashed_password"] = (
+                        self.cipher_manager.hash_password(raw_password)
                     )
                 ws_conn_successful, msg = self._get_ws_manager().connect()
                 if ws_conn_successful:
                     self._get_ws_manager().is_login_phase = False
-                    if self.config.data["cipher_enabled"]:
-                        self.config.data["hashed_password"] = (
-                            self.cipher_manager.hash_password(raw_password)
-                        )
-                    if not self.config.data["save_password"]:
+                    if self.config.data["cipher_enabled"] or not self.config.data["save_password"]:
                         self.config.data["password"] = ""
-                    if display_login_success_dialog:
+                    if display_login_success_dialog and not self.config.data.get("hide_login_success_dialog", False):
+                        dialog_options = {}
+                        if not (PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI):
+                            dialog_options["on_dont_show_again"] = lambda: self.config.save_preferences(
+                                {"hide_login_success_dialog": True}
+                            )
                         CustomDialog(
                             "Success! ClipCascade will now run in the task bar/menu bar.",
                             msg_type="success",
                             timeout=5000,
+                            **dialog_options,
                         ).mainloop()
                     break
                 else:
@@ -223,22 +259,22 @@ class Application:
             if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
                 Echo("-" * 53)
 
-    def _get_ws_manager(self):
-        if self.config.data["server_mode"] == "P2P":
-            return self.p2p_manager
-        else:
-            return self.stomp_manager
+        return display_login_success_dialog  # A form login commits the storage choice.
 
-    def get_version_update_status(self) -> list:
+    def _get_ws_manager(self):
+        return self.transport_manager
+
+    def get_version_update_status(self) -> list | None:
         """
         Checks for a new version of the application by comparing the current version
         with the one available in a remote JSON file.
 
         Returns:
-        list: [bool, str, str, str] - [Is new version available, latest version, current version, release URL]
+        [Is new version available, latest version, current version, release URL],
+        or None when the check fails.
         """
         try:
-            response = RequestManager.get(VERSION_URL)
+            response = RequestManager.get(VERSION_URL, timeout=(5, 10))
             response_data = response.json()
             if PLATFORM == WINDOWS:
                 key = "windows"
@@ -250,11 +286,12 @@ class Application:
                 else:
                     key = "linux_non_gui"
 
-            if response_data[key] != APP_VERSION:
-                return [True, response_data[key], APP_VERSION, RELEASE_URL]
+            latest_version = response_data[key]
+            newer = parse_version(latest_version) > parse_version(APP_VERSION)
+            return [newer, latest_version.strip(), APP_VERSION, RELEASE_URL]
         except Exception as e:
             logging.error(f"Error checking for new version: {e}")
-        return [False, "", APP_VERSION, RELEASE_URL]
+        return None  # Unknown/offline: retain the last successful result.
 
     def get_donation_url(self) -> str:
         try:
@@ -283,27 +320,81 @@ class Application:
             Echo(GITHUB_URL.center(53))
             Echo("*" * 53)
 
+    def _shutdown_macos(self, logoff=False):
+        """Run on a worker while AppKit continues servicing native UI callbacks."""
+        try:
+            if logoff:
+                self.logoff_and_exit()
+            else:
+                self._get_ws_manager().disconnect()
+        finally:
+            try:
+                # Both managers are constructed at startup, even in relay mode.
+                # Wait for P2P cleanup before stopping its asyncio worker.
+                self.p2p_manager.shutdown()
+            finally:
+                self._cleanup_lock_file()
+                self._macos_shutdown_complete = True
+
+    def load_saved_config(self):
+        while not self.config.load():
+            if self.config.credential_load_error is None:
+                return  # First run: there is no saved login to recover.
+            dialog = CustomDialog(
+                "ClipCascade is not connected because saved login data could not be accessed.\n\n"
+                + self.config.credential_load_error
+                + (
+                    "\n\nRetry may show an OS unlock or permission prompt. "
+                    if self.config.credentials_use_keyring
+                    else "\n\nRetry after checking the saved DATA file. "
+                )
+                + "You can also sign in manually or exit.",
+                msg_type="warning",
+                actions=[("Retry", "retry"), ("Sign in", "sign_in"), ("Exit", "exit")],
+            )
+            dialog.mainloop()
+            if dialog.result == "sign_in":
+                return
+            if dialog.result != "retry":
+                sys.exit(0)
+
     def run(self):
         try:
             self.banner()
             self.setup_logging()
             self.ensure_single_instance()
-            self.config.load()
-            self.authenticate_and_connect()
-            self.config.save()
-            update_available = self.get_version_update_status()
+            self.load_saved_config()
+            self.update_checker.start()
+            manual_login = self.authenticate_and_connect()
+            if not self.config.save(commit_storage=manual_login):
+                # Secrets are only ever stored in the OS credential store, so a
+                # failed save is always a credential store or DATA file problem.
+                storage_help = (
+                    "Check that the OS credential store is available, unlocked, and allows ClipCascade access. "
+                    "If running from source, also check that the Python 'keyring' package is installed "
+                    "in the same environment used to run ClipCascade. "
+                    "Also check that the DATA file location is writable."
+                )
+                CustomDialog(
+                    "ClipCascade is connected, but the login could not be saved. "
+                    "Automatic login may not work next time. Existing saved data has been preserved.\n\n"
+                    + storage_help,
+                    msg_type="warning",
+                ).mainloop()
             donation_url = self.get_donation_url()
 
             sys_tray = TaskbarPanel(
                 on_connect_callback=self._get_ws_manager().manual_reconnect,
                 on_disconnect_callback=self._get_ws_manager().disconnect,
                 on_logoff_callback=self.logoff_and_exit,
-                new_version_available=update_available,
+                new_version_available=self.update_checker.status,
                 github_url=GITHUB_URL,
                 donation_url=donation_url,
                 ws_interface=self._get_ws_manager(),
                 config=self.config,
+                **({"on_shutdown_callback": self._shutdown_macos} if PLATFORM == MACOS else {}),
             )
+            sys_tray.update_checker = self.update_checker
             self._get_ws_manager().set_tray_ref(sys_tray)
             sys_tray.run()
         except Exception as e:
@@ -313,9 +404,11 @@ class Application:
                 msg + "\nCheck logs in project directory", msg_type="error"
             ).mainloop()
         finally:
-            self._get_ws_manager().disconnect()
-            if PLATFORM == MACOS or PLATFORM.startswith(LINUX):
-                if self.lock_file is not None:
-                    fcntl.flock(self.lock_file, fcntl.LOCK_UN)
-                    self.lock_file.close()
-                    os.remove(self.mutex_identifier)
+            self.update_checker.stop()
+            if not (PLATFORM == MACOS and self._macos_shutdown_complete):
+                try:
+                    self._get_ws_manager().disconnect()
+                except Exception:
+                    pass
+                if PLATFORM == MACOS or PLATFORM.startswith(LINUX):
+                    self._cleanup_lock_file()

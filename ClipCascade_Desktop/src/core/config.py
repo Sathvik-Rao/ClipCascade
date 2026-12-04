@@ -4,13 +4,25 @@ import json
 import logging
 import os
 import re
+import tempfile
 from urllib.parse import urlparse
 from core.constants import *
+from utils import secret_storage
 
 
 class Config:
     SECRET_FIELDS = frozenset({"hashed_password", "cookie", "csrf_token", "password"})
     KEYRING_SERVICE = "ClipCascade"
+    # Settings that may be saved on their own, without touching the login.
+    # Credential storage is not among them: secrets always go to the OS
+    # keyring, so there is no plaintext-on-disk mode to switch to.
+    DEVICE_PREFERENCE_FIELDS = frozenset({
+        "notification", "update_notifications", "download_notifications", "clipboard_notifications", "save_password",
+        "max_clipboard_size_local_limit_bytes", "clipboard_limit_display",
+        "enable_image_sharing", "enable_file_sharing", "default_file_download_location",
+        "send_clipboard", "receive_clipboard",
+        "hide_login_success_dialog",
+    })
 
     def __init__(self, file_name=DATA_FILE_NAME, keyring_backend=None):
         self.file_name = file_name
@@ -27,9 +39,16 @@ class Config:
             "salt": "",
             "csrf_token": "",
             "notification": True,
+            "update_notifications": True,
+            "download_notifications": True,
+            "clipboard_notifications": False,
+            "hide_login_success_dialog": False,
             "save_password": False,
             "password": "",
             "max_clipboard_size_local_limit_bytes": MAX_SIZE,
+            "clipboard_limit_display": None,
+            "send_clipboard": True,
+            "receive_clipboard": True,
             "enable_image_sharing": False,
             "enable_file_sharing": False,
             "default_file_download_location": "",
@@ -45,8 +64,22 @@ class Config:
             # the fleet still runs < 3.2.0.
             "allow_legacy_v1": False,
         }
+        # Secrets exactly as they were found in the DATA file (pre-keyring
+        # installs). They are written back verbatim until the keyring holds
+        # them, and never replaced by newer values: a secret that did not
+        # reach the keyring must not newly land on disk in plaintext.
+        self._disk_secrets = {}
+        # Set when the keyring could not be read. Empty in-memory secrets then
+        # mean "unknown", not "logged out", so keyring entries are kept.
+        self._credentials_unavailable = False
+        self.credential_load_error = None
 
-    def save(self):
+    @property
+    def credentials_use_keyring(self):
+        """Saved login secrets live in the OS keyring whenever one is available."""
+        return self._keyring() is not None
+
+    def save(self, *, commit_storage=False):
         """
         Persist non-secret settings to DATA file and secrets to the OS keyring.
 
@@ -55,22 +88,96 @@ class Config:
         on a machine with no keyring backend (a headless Linux box, typically)
         the secrets went nowhere and were deleted from disk in the same pass,
         silently ending a working login with nothing but a warning in a log.
+
+        Returns False when the settings could not be written, or when a secret
+        held in memory could not be stored in the keyring (the login will then
+        not survive a restart). commit_storage is accepted for callers written
+        against the optional-storage API and has no effect: there is no
+        plaintext storage mode to commit to.
         """
         try:
             persisted = self._save_secrets()
             temp = {
                 key: value
                 for key, value in self.data.items()
-                if key not in persisted
+                if key not in self.SECRET_FIELDS
             }
-            with open(self.file_name, "w") as f:
-                json.dump(temp, f, indent=4)
+            for key in self.SECRET_FIELDS:
+                if key not in persisted and key in self._disk_secrets:
+                    temp[key] = self._disk_secrets[key]
+            self._write_data_file(temp)
+            for key in persisted:
+                self._disk_secrets.pop(key, None)
+        except Exception as e:
+            logging.error(f"Failed to save data: {e}")
+            return False
+        unsaved = [
+            key
+            for key in self.SECRET_FIELDS
+            if key not in persisted and not self._is_empty_secret(key, self.data.get(key))
+        ]
+        if unsaved:
+            logging.warning(
+                "Login secrets were not stored in the OS keyring: %s", ", ".join(sorted(unsaved))
+            )
+            return False
+        return True
+
+    def save_preferences(self, updates):
+        """
+        Persist device preferences only, leaving the saved login untouched.
+
+        Reads the DATA file as it is on disk rather than writing self.data, so a
+        login being typed into the form is not saved early, and no secret is
+        ever written by this path.
+        """
+        if not updates.keys() <= self.DEVICE_PREFERENCE_FIELDS:
+            raise ValueError("Only device preferences can be saved independently")
+        try:
+            if os.path.isfile(self.file_name):
+                with open(self.file_name, "r") as source:
+                    saved = json.load(source)
+                if not isinstance(saved, dict):
+                    raise ValueError("DATA file does not contain a settings object")
+            else:
+                saved = {
+                    key: value
+                    for key, value in self.data.items()
+                    if key not in self.SECRET_FIELDS
+                }
+            saved.update(updates)
+            self._write_data_file(saved)
+        except Exception as error:
+            logging.error("Could not save device preferences (%s)", type(error).__name__)
+            return False
+        self.data.update(updates)
+        if updates.get("save_password") is False and not self._credentials_unavailable:
+            # Turning the option off removes the stored password now, not at
+            # the next login. The in-memory value may still be needed for a
+            # login that is being typed.
+            keyring = self._keyring()
+            if keyring is not None:
+                self._delete_secret(keyring, self._secret_account("password"))
+        return True
+
+    def _write_data_file(self, data):
+        """Replace DATA atomically; the file is created owner-only (0600)."""
+        temporary_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=os.path.dirname(os.path.abspath(self.file_name)), delete=False,
+            ) as target:
+                temporary_path = target.name
+                json.dump(data, target, indent=4)
+            os.replace(temporary_path, self.file_name)
+            temporary_path = None
             try:
                 os.chmod(self.file_name, 0o600)
             except Exception:
                 pass
-        except Exception as e:
-            logging.error(f"Failed to save data: {e}")
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
 
     def load(self):
         """
@@ -78,15 +185,26 @@ class Config:
 
         Legacy secrets still present in the DATA file are migrated into the keyring
         and scrubbed from disk on the next successful save.
+
+        Returns False when there is nothing to load, or when saved data could
+        not be read. In the second case credential_load_error says why, so the
+        caller can offer to retry, sign in, or exit.
         """
+        self.credential_load_error = None
         if os.path.isfile(self.file_name):
             try:
                 with open(self.file_name, "r") as f:
                     file_data = json.load(f)
+                if not isinstance(file_data, dict):
+                    raise ValueError("DATA file does not contain a settings object")
+                # Left by the optional credential-storage mode of other builds.
+                file_data.pop("secret_ref", None)
+                file_data.pop("use_keyring", None)
 
                 legacy_secrets = {
                     key: file_data[key] for key in self.SECRET_FIELDS if key in file_data
                 }
+                self._disk_secrets = dict(legacy_secrets)
 
                 for key, value in file_data.items():
                     if key not in self.SECRET_FIELDS:
@@ -102,23 +220,38 @@ class Config:
                 for key in ("cookie", "csrf_token", "password"):
                     if key in legacy_secrets:
                         self.data[key] = legacy_secrets[key]
+            except Exception as e:
+                logging.error(f"Failed to load data: {e}")
+                self.credential_load_error = (
+                    "The saved DATA file could not be read or contains invalid login data."
+                )
+                return False
 
-                # Keyring values take precedence over legacy file secrets.
+            # Keyring values take precedence over legacy file secrets.
+            try:
                 self._load_secrets()
+            except Exception as e:
+                self._credentials_unavailable = True
+                self.credential_load_error = (
+                    "The credential service is unavailable."
+                    if secret_storage.is_service_unavailable(e)
+                    else "Saved login data could not be read from the OS credential store. "
+                    "It may be locked, or access may have been denied or cancelled."
+                )
+                logging.warning(
+                    "Could not load saved ClipCascade credentials (%s)", type(e).__name__
+                )
+                return False
+            self._credentials_unavailable = False
 
-                if legacy_secrets:
-                    # Migrate: write secrets to keyring and rewrite DATA without them.
-                    self.save()
+            if legacy_secrets:
+                # Migrate: write secrets to keyring and rewrite DATA without them.
+                if self.save():
                     logging.info(
                         "Migrated desktop secrets from DATA file into OS keyring"
                     )
 
-                return True
-            except Exception as e:
-                logging.error(f"Failed to load data: {e}")
-                logging.error(
-                    "Try deleting DATA file in the program directory, and re-run the program again"
-                )
+            return True
         return False
 
     def clear_secrets(self):
@@ -202,6 +335,10 @@ class Config:
             value = self.data.get(key)
             account = self._secret_account(key)
             if self._is_empty_secret(key, value):
+                if self._credentials_unavailable:
+                    # The keyring could not be read, so an empty value here is
+                    # not a logout. Deleting would destroy a login we never saw.
+                    continue
                 self._delete_secret(keyring, account)
                 persisted.add(key)
                 continue
@@ -215,20 +352,30 @@ class Config:
                     f"Could not save {key} to the OS keyring: {e}. Leaving the "
                     f"existing on-disk value in place rather than losing it."
                 )
+        held = {
+            key for key in self.SECRET_FIELDS
+            if not self._is_empty_secret(key, self.data.get(key))
+        }
+        if held and held <= persisted:
+            # A fresh login reached the keyring, so it is readable again.
+            self._credentials_unavailable = False
         return persisted
 
     def _load_secrets(self):
+        """
+        Read secrets from the OS keyring.
+
+        A read error is raised rather than skipped: carrying on would look like
+        "no saved login" and the next save would delete entries that were only
+        unreadable for the moment (a locked keychain, a denied prompt).
+        """
         keyring = self._keyring()
         if keyring is None:
             return
 
         for key in self.SECRET_FIELDS:
             account = self._secret_account(key)
-            try:
-                value = keyring.get_password(self.KEYRING_SERVICE, account)
-            except Exception as e:
-                logging.warning(f"Could not load {key} from OS keyring: {e}")
-                continue
+            value = keyring.get_password(self.KEYRING_SERVICE, account)
             if value is None:
                 continue
             try:

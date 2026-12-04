@@ -12,6 +12,11 @@ export const PROTOCOL_VERSION = 2;
 export const REPLAY_CACHE_MAX = 2048;
 export const MAX_TRACKED_SENDERS = 64;
 export const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
+export const SELF_ORIGINATED_MESSAGE = 'Ignoring self-originated message';
+export const LEGACY_CIPHERTEXT_REJECTED =
+  'Rejected legacy un-versioned payload (no replay or metadata binding). ' +
+  'Upgrade all devices to 3.2.0+.';
+export const BINARY_CONTENT_TYPE = 'application/octet-stream';
 
 /**
  * Rejects duplicate (senderDeviceId, counter) pairs within a bounded window.
@@ -215,6 +220,144 @@ export function extractTransportEnvelope(body) {
 }
 
 /**
+ * Recover the v2 envelope from a reassembled P2P wire string.
+ *
+ * Every current sender serialises a whole v2 envelope and fragments that, so
+ * anything else is a pre-3.2.0 peer: a bare {nonce,ciphertext,tag} blob or a
+ * plain string. Neither carries a counter, timestamp, or metadata binding, so
+ * both are refused whether or not encryption is enabled.
+ */
+export function extractP2PEnvelope(wire) {
+  if (typeof wire !== 'string' || !wire.startsWith('{')) {
+    throw new Error(LEGACY_CIPHERTEXT_REJECTED);
+  }
+  let envelope;
+  try {
+    envelope = JSON.parse(wire);
+  } catch {
+    throw new Error(LEGACY_CIPHERTEXT_REJECTED);
+  }
+  if (
+    !envelope ||
+    typeof envelope !== 'object' ||
+    Array.isArray(envelope) ||
+    envelope.payload === undefined
+  ) {
+    throw new Error(LEGACY_CIPHERTEXT_REJECTED);
+  }
+  return envelope;
+}
+
+// Mirrors the desktop cap in p2p_manager.py. Without it, a peer sets
+// totalFragments and the receiver allocates an array of that size before any
+// authentication has happened.
+export const MAX_RECEIVING_FRAGMENTS = 4096;
+const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Validate peer-supplied P2P fragment metadata before it indexes anything or
+ * sizes an allocation. Port of desktop's _is_valid_fragment_metadata.
+ */
+export function isValidFragmentMetadata(metadata, payload, fragmentSize) {
+  if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) {
+    return false;
+  }
+  if (typeof metadata.id !== 'string' || !UUID_RE.test(metadata.id)) {
+    return false;
+  }
+  if (typeof metadata.isFragmented !== 'boolean') {
+    return false;
+  }
+  const {index, totalFragments} = metadata;
+  if (!Number.isSafeInteger(index) || !Number.isSafeInteger(totalFragments)) {
+    return false;
+  }
+  if (totalFragments < 1 || totalFragments > MAX_RECEIVING_FRAGMENTS) {
+    return false;
+  }
+  if (index < 0 || index >= totalFragments) {
+    return false;
+  }
+  const rawSize = metadata.combinedRawPayloadSizeInBytes ?? 0;
+  if (!Number.isSafeInteger(rawSize) || rawSize < 0) {
+    return false;
+  }
+  return typeof payload === 'string' && payload.length <= fragmentSize * 2;
+}
+
+export const isSelfOriginatedRejection = error =>
+  error?.message === SELF_ORIGINATED_MESSAGE;
+
+const hasOwn = (object, key) =>
+  Object.prototype.hasOwnProperty.call(object, key);
+
+/**
+ * Classify a STOMP MESSAGE frame from the clipboard subscription before any of
+ * it is decrypted or applied.
+ *
+ * - "binary": a CCB1 frame. Its content is not wrapped in a v2 envelope, so
+ *   accepting it would skip every v2 check. This client never advertises CCB1,
+ *   so a conforming server never sends one; anything that does is refused.
+ * - "control": a server-generated relay control ("_cc_control"). It carries no
+ *   clipboard data and must never reach the clipboard path.
+ * - "invalid": not a JSON object.
+ * - "clipboard": a JSON frame for extractTransportEnvelope / unwrapInbound.
+ *
+ * @returns {{kind: 'binary'|'control'|'invalid'|'clipboard', body?: object}}
+ */
+export function classifyStompClipboardFrame(message) {
+  const contentType = String(message?.headers?.['content-type'] ?? '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  if (contentType === BINARY_CONTENT_TYPE) {
+    return {kind: 'binary'};
+  }
+  let body;
+  try {
+    body = JSON.parse(message?.body);
+  } catch {
+    return {kind: 'invalid'};
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return {kind: 'invalid'};
+  }
+  if (hasOwn(body, '_cc_control')) {
+    return {kind: 'control'};
+  }
+  return {kind: 'clipboard', body};
+}
+
+/**
+ * Classify a P2P data channel message. Only JSON text is accepted: a binary
+ * message is a CCB1 frame, which is not wrapped in a v2 envelope.
+ *
+ * @returns {{kind: 'binary'|'keepalive'|'control'|'invalid'|'clipboard', message?: object}}
+ */
+export function classifyDataChannelMessage(data) {
+  if (typeof data !== 'string') {
+    return {kind: 'binary'};
+  }
+  let message;
+  try {
+    message = JSON.parse(data);
+  } catch {
+    return {kind: 'invalid'};
+  }
+  if (!message || typeof message !== 'object' || Array.isArray(message)) {
+    return {kind: 'invalid'};
+  }
+  if (message._cc_keepalive === true) {
+    return {kind: 'keepalive', message};
+  }
+  if (hasOwn(message, '_cc_control')) {
+    return {kind: 'control'};
+  }
+  return {kind: 'clipboard', message};
+}
+
+/**
  * @returns {Promise<{payload:string,type:string}>}
  */
 export async function unwrapInbound(args) {
@@ -285,7 +428,7 @@ export async function unwrapInbound(args) {
     throw new Error('Message timestamp outside allowed skew');
   }
   if (localDeviceId && sender === localDeviceId) {
-    throw new Error('Ignoring self-originated message');
+    throw new Error(SELF_ORIGINATED_MESSAGE);
   }
 
   if (cipherEnabled) {

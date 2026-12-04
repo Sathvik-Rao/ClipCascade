@@ -120,3 +120,36 @@ export function validateServerUrl(inputUrl) {
   }
   return trimmed;
 }
+
+// The only WebSocket endpoints a ClipCascade server exposes. A server URL may
+// not carry a path (validateServerUrl), so a WebSocket URL is always the
+// validated origin plus exactly one of these.
+export const WEBSOCKET_ENDPOINTS = ['/clipsocket', '/p2psignaling'];
+
+/**
+ * Apply the same cleartext policy to a WebSocket URL before a socket is opened.
+ *
+ * The WebSocket URL is derived from the server URL, but it is also stored and
+ * handed to native code on its own, so it is re-checked at the point of use
+ * rather than trusted because an earlier step produced it.
+ *
+ * @param {string} inputUrl
+ * @returns {string} the normalised ws:// or wss:// URL
+ * @throws {Error}
+ */
+export function validateWebSocketUrl(inputUrl) {
+  if (!inputUrl || typeof inputUrl !== 'string') {
+    throw new Error('Invalid WebSocket URL');
+  }
+  const match = /^(wss?):\/\/([^/?#\\\s]+)(\/[^?#\s]*)?$/i.exec(inputUrl.trim());
+  if (!match) {
+    throw new Error('Invalid WebSocket URL');
+  }
+  const secure = match[1].toLowerCase() === 'wss';
+  const path = match[3] || '';
+  if (!WEBSOCKET_ENDPOINTS.includes(path)) {
+    throw new Error('WebSocket URL must point to a ClipCascade endpoint');
+  }
+  const origin = validateServerUrl(`${secure ? 'https' : 'http'}://${match[2]}`);
+  return origin.replace(/^http/, 'ws') + path;
+}

@@ -1,4 +1,5 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
+import {NativeModules} from 'react-native';
 import * as Keychain from 'react-native-keychain';
 
 /**
@@ -12,6 +13,11 @@ export const SECRET_KEYS = new Set([
 ]);
 
 const KEYCHAIN_SERVICE_PREFIX = 'ClipCascade';
+
+// Prefix written by the native ProtectedStorage helper. A row carrying it holds
+// Keystore-wrapped ciphertext rather than the secret itself, so it must be
+// unwrapped natively before it can be migrated into the keychain.
+const PROTECTED_STORAGE_PREFIX = 'keystore:v1:';
 
 const secretService = key => `${KEYCHAIN_SERVICE_PREFIX}/${key}`;
 
@@ -48,6 +54,31 @@ export const setSecret = async (key, value) => {
 };
 
 /**
+ * Unwrap a value that the native ProtectedStorage helper left in AsyncStorage.
+ * Returns null when it cannot be unwrapped (key lost, module missing); the
+ * caller then drops the row instead of treating ciphertext as the secret.
+ */
+const readNativeProtectedValue = async key => {
+  try {
+    const reader = NativeModules.NativeBridgeModule?.readProtectedValue;
+    if (typeof reader !== 'function') {
+      return null;
+    }
+    const value = await reader(key);
+    if (
+      typeof value !== 'string' ||
+      isEmptySecret(value) ||
+      value.startsWith(PROTECTED_STORAGE_PREFIX)
+    ) {
+      return null;
+    }
+    return value;
+  } catch {
+    return null;
+  }
+};
+
+/**
  * Read a secret from keychain; migrate legacy AsyncStorage values on first read.
  */
 export const getSecret = async key => {
@@ -76,6 +107,12 @@ export const getSecret = async key => {
     parsed = JSON.parse(raw);
   } catch {
     parsed = raw;
+  }
+  if (
+    typeof parsed === 'string' &&
+    parsed.startsWith(PROTECTED_STORAGE_PREFIX)
+  ) {
+    parsed = await readNativeProtectedValue(key);
   }
   if (!isEmptySecret(parsed)) {
     await setSecret(key, parsed);
@@ -173,4 +210,10 @@ export const clearAsyncStorage = async () => {
   } catch (e) {
     throw e;
   }
+};
+
+// Publish related transport fields in one storage operation.
+export const saveTransportSettings = async settings => {
+  const keys = ['server_mode', 'websocket_url', 'stun_url', 'maxsize'];
+  await AsyncStorage.multiSet(keys.map(key => [key, JSON.stringify(settings[key])]));
 };

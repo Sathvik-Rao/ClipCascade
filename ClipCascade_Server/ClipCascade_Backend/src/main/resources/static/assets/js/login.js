@@ -5,8 +5,9 @@ document.addEventListener("DOMContentLoaded", function () {
     return;
   }
 
-  loginForm.addEventListener("submit", function () {
-    const rawPassword = passwordField.value;
-    passwordField.value = sha3_512(rawPassword);
+  // Hash only the submitted form data, so the visible field keeps the entered
+  // password for password managers while the server still receives SHA3-512.
+  loginForm.addEventListener("formdata", function (event) {
+    event.formData.set("password", sha3_512(passwordField.value));
   });
 });
