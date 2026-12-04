@@ -2,6 +2,68 @@
 
 Branch `hardening/security-baseline`. Independent audit (2026-07-16) found over-claiming; blockers below were fixed in a follow-up patch. Remaining items are honestly **not** "fully done."
 
+## Upstream 3.5.1 merge (2026-12-04)
+
+Branch `hardening/merge-upstream-3.5.1` merges upstream `v3.5.1` (`2f027d8`) into
+this fork. Every hardening rule above was kept: protocol v2 inside `payload`, v1
+and unbound ciphertext refused, CCB1 never advertised, `_cc_control` frames
+dropped, secrets in the OS keyring under the same service and account names,
+cleartext only to loopback / RFC1918 / `100.64.0.0/10` / `*.ts.net`, CSP
+`script-src 'self'`, and fail-closed startup on missing secrets.
+
+**Wire changes a deployment will notice.** New clients send
+`x-clipcascade-no-self-echo: true` and `x-clipcascade-receive-limit` on CONNECT
+and put `metadata.contentSizeBytes` in each frame. An older server ignores all
+three and keeps echoing a client's own message back to it; the new client drops
+that echo as self-originated. New server: P2S now enforces
+`CC_MAX_WS_CONNECTIONS_PER_USER` (P2P already did), refuses a second
+SUBSCRIBE on the same STOMP session, and rejects a socket whose login session
+has ended. A refused CONNECT gets no STOMP ERROR frame; the client times out
+and retries, as it already did for other refused frames.
+
+**Interop, checked by hand on 2026-12-04** (scratch harness driving the real
+`STOMPManager`, not in CI):
+
+| Case | Result |
+|------|--------|
+| Desktop `v3.2.0-hardened.4` ↔ merged desktop, through the old server and through the merged server | Text, Unicode, image and files delivered both ways; a replayed frame and a v1 frame refused |
+| Old desktop ↔ old desktop through the merged server | Same |
+| Desktop ↔ mobile ciphertext | Frames from each runtime decrypted and validated by the other (text, Unicode, image, files); replay refused |
+| Live Mac ↔ Windows clients through the production server | Marker text arrived both ways |
+| Merged server, `CC_MAX_WS_CONNECTIONS_PER_USER=3` | Fourth CONNECT refused; a duplicate SUBSCRIBE adds no second delivery |
+
+**Fixed after review of the merge.**
+
+| Was | Now |
+|-----|-----|
+| Spring's `ForwardedHeaderFilter` rewrote `getRemoteAddr()` from the left-most `X-Forwarded-For`, so a client behind the reverse proxy chose its own brute-force key | The resolver unwraps to the container request and applies the right-most-untrusted-hop rule; `reverse-proxy/compose.yml` sets `CC_TRUSTED_PROXY_CIDRS` |
+| `SessionCreationPolicy.ALWAYS` set a session cookie on `/health` and every static asset | `IF_REQUIRED` |
+| The JDBC session cookie ignored `server.servlet.session.cookie.*` | Built from `ServerProperties`; `SameSite=Lax` by default, `Secure` when configured |
+| P2S ignored the per-user connection cap and allowed duplicate subscriptions | Both enforced in the STOMP inbound interceptor |
+| A websocket outlived the login session it was opened with | Checked on connect against the JDBC or in-memory session registry |
+| Recipient updates were sent while holding the delivery lock | Snapshots taken under the lock, sent after it |
+| A large frame could hit the fixed send time limit | Time limit scales with `CC_MAX_MESSAGE_SIZE_IN_MiB` |
+| `/latest-server-version` fetched GitHub on every call | One-hour cache, five-minute back-off after a failure |
+| API calls answered 500 for bad input or a missing entity | 400 for invalid input, 404 for a missing entity, 500 otherwise |
+| P2P signaling had no rate limit by default (`-1`) | 50 messages per second per session |
+| The login form needed `FormDataEvent` | Falls back to hashing on submit |
+| CI checked published compose ports by text match and never rendered the reverse-proxy overlays | `docker compose config --format json` checked with `jq`; every overlay rendered and checked for loopback-only ports |
+| The npm audit exception for Metro's dependency matched by name only | Fails if that package becomes reachable outside `metro` |
+| Android build broke after the merge (`sendToReactNative` does not exist here) | Event emitted directly |
+| Mobile: size checked after decoding; fetch followed cross-origin redirects; `file://` and own-provider attachment URIs read; tile crashed on Android 14+; P2P cleared local state before authenticating; unchecked file names, peer IDs and donation links; 40 MP+ images decoded in full; update check ran with notifications off | Each fixed with a test where the code is JavaScript; Kotlin changes compile but were not run on a device |
+| Desktop: Pillow could hand a received EPS to Ghostscript; images decoded before the size check; WebSocket handshake and login followed redirects (cookie and password could leave the configured origin); P2P skipped envelope checks with the cipher off; no file-count cap, file sizes read before checking; quadratic renaming of colliding names; Windows-unsafe names accepted; oversized STOMP frames parsed; a forged P2P message cancelled the current transfer; unbounded peer lists, IDs, keys and trust file; control characters printed by the CLI; update check ran with notifications off | Each fixed with a unit test; old and new desktop clients still interoperate through both servers |
+| macOS one-file app extracted to `$TMPDIR`, which macOS purges after a few days; a long-running client then lost its CA bundle and stopped reconnecting (seen 2026-11-17) | One-folder app bundle |
+
+**Left open from that review:** replay windows are not persisted across restarts;
+inbound sharing has no per-type toggles; received files get no quarantine or
+Mark-of-the-Web; `169.254.0.0/16` is not treated as private; mobile has dead
+code and unused provider paths; a refused CONNECT gets no ERROR frame; a revoked
+session is not re-checked after the transaction that revoked it commits; the
+desktop trust file keeps 64 devices and drops the oldest, so a peer in the same
+account can push trusted devices back to first-use trust by announcing many new
+ones; login no longer follows an `http://` to `https://` redirect, so the server
+URL must be the final address.
+
 ## Verified done
 
 | Area | Status |
@@ -31,7 +93,7 @@ Branch `hardening/security-baseline`. Independent audit (2026-07-16) found over-
 | Area | Reality |
 |------|---------|
 | **Desktop → iOS encrypted sync** | **Fix applied, not yet confirmed on a device.** Desktop emitted a 16-byte GCM nonce (PyCryptodome's default when none is passed); Apple's CryptoKit `AES.GCM.Nonce(data:)` accepts only 12, so every encrypted message was undecryptable on iOS. `cipher_manager.py` now emits 12 bytes, which Android and desktop also accept, and decryption stays length-agnostic so older 16-byte messages still open. Still needs a real iOS device to confirm end to end — nobody here could execute CryptoKit. |
-| Desktop↔mobile interop test | **Now exists.** `ClipCascade_Desktop/src/tests/protocol_corpus.json` is one accept/reject corpus driven through both `protocol_v2.py` and `protocolV2.js`. Still no test that runs real ciphertext between the two runtimes in one process; the corpus is cipher-off. |
+| Desktop↔mobile interop test | `ClipCascade_Desktop/src/tests/protocol_corpus.json` is one accept/reject corpus driven through both `protocol_v2.py` and `protocolV2.js`, cipher-off. Real ciphertext between the two runtimes was checked by hand on 2026-12-04 (see the 3.5.1 section) but is **still not in CI**. |
 | Interactive P2P pairing UI | **TOFU** only — first validly self-signed `DEVICE_ANNOUNCE` is auto-trusted; no pin/dialog. Blast radius is limited by the server scoping each signaling room to one authenticated account (`P2PWebSocketHandler.java:84,266,279`), so joining needs that account's credentials — but a malicious *server* can still inject a device. The `p2p_require_pairing` config flag was **removed**: it was never read, so it implied a control that did not exist. |
 | Mobile P2P **signed** signaling | **Not implemented** — mobile still sends unsigned OFFER/ANSWER/ICE; desktop rejects them. |
 | Desktop↔mobile P2P mesh | Broken until mobile signs; **use P2S over Tailscale** (recommended). `server_mode` is fetched from the server, so a server can push clients into P2P where this silently cannot work. |
@@ -40,13 +102,13 @@ Branch `hardening/security-baseline`. Independent audit (2026-07-16) found over-
 | DNS-based mesh bypass | `networkPolicy.js` checks the URL **string**, never the resolved IP, so `http://evil.localhost` (or a rebinding answer) still passes. |
 | Mobile IPv6 mesh | Tailscale IPv6 (`fd7a:115c:a1e0::/48`) is rejected — the module is IPv4-only. Fails closed, but the "private mesh" claim is IPv4-only in practice. |
 | True multi-GB binary streaming | Still base64 + fragment; not raw byte streams. |
-| Desktop P2P stream cap | Peer-declared `wireSizeInBytes` can now only **lower** the cap, never raise it (clamped to `limit * 4`). |
-| Mobile fragment DoS caps | Desktop's validator is ported: UUID id, safe-integer index/total, `MAX_RECEIVING_FRAGMENTS` 4096. |
+| Desktop P2P stream cap | Peer-declared `wireSizeInBytes` can now only **lower** the cap, never raise it (clamped to `limit * 4`). STOMP frames over eight times the receive limit (plus 64 KiB) are dropped before parsing since 2026-12-04, but websocket-client still reads the whole frame into memory first. |
+| Mobile fragment DoS caps | Desktop's validator is ported: UUID id, safe-integer index/total, `MAX_RECEIVING_FRAGMENTS` 4096. Since 2026-12-04 a fragment count that cannot fit the local receive limit is refused too. |
 | Password-change rate limiting | `updateOwnPassword` never touches `BruteForceProtectionService`. BCrypt strength 12 → an authenticated caller can burn CPU, and a session-hijacker can brute-force the current password unthrottled. |
 | Server password strength | Cannot be enforced: all clients pre-hash, so `UserValidator` only ever sees a 128-hex string. `minlength=12` in the UI is advisory. |
-| Session cookie flags | No `server.forward-headers-strategy` / `session.cookie.secure` / `same-site`. Behind a TLS-terminating proxy, JSESSIONID never gets `Secure`. |
-| `/donate` open redirect | Redirects to the `funding` field fetched from GitHub. Default-off (`CC_DONATIONS_ENABLED=false`); no scheme/host allowlist. |
-| Desktop update check | Calls `raw.githubusercontent.com` on every start with no opt-out (the `CC_UPDATE_CHECK_ENABLED` flag is server-side only) — a private-mesh install still phones home. |
+| Session cookie flags | `SameSite=Lax` by default since 2026-12-04, and the JDBC session cookie honours `server.servlet.session.cookie.*`. `reverse-proxy/compose.yml` sets the forward-headers strategy and `Secure`; the plain `docker-compose` setup does not, which suits HTTP over Tailscale but leaves JSESSIONID without `Secure` behind any other TLS proxy unless `SERVER_SERVLET_SESSION_COOKIE_SECURE=true` is set. |
+| `/donate` open redirect | Server still redirects to the `funding` field fetched from GitHub with no scheme/host allowlist; default-off (`CC_DONATIONS_ENABLED=false`). The mobile app opens only `https` links on an allowlisted host since 2026-12-04. |
+| Desktop update check | Since 2026-12-04 no request is made while update notifications are off (desktop and mobile). With them on, clients still fetch `version.json` from GitHub once a day. |
 | iOS native CI | No macOS/`xcodebuild` job. |
 | Provenance attestations | Docs only; no SLSA/attest on tags. |
 | `style-src 'unsafe-inline'` | Still required for legacy inline styles. |
@@ -57,7 +119,7 @@ Branch `hardening/security-baseline`. Independent audit (2026-07-16) found over-
 
 ## Fixed in the fourth review pass (2026-07-18)
 
-Four independent AI reviews (Claude Opus 4.8, Cursor Grok 4.5 ×2, Composer) audited
+Four independent reviews audited
 the branch after it had been called merge-ready. Two P0s and eight P1s, several of
 them self-inflicted. Every fix below has a regression test.
 
@@ -125,21 +187,20 @@ helper.
 
 Tests: desktop 22 → 34, mobile 13 → 28, server 4 → 14.
 
-## Prompt for next AI
+## Next steps
 
 ```text
 Do NOT claim remaining work is done. Priority:
 1. Confirm the 12-byte GCM nonce on a real iOS device. The emit side is fixed
    (cipher_manager.py) but CryptoKit was never executed here, so it is reasoned
    from Apple's contract rather than observed.
-2. A real desktop<->mobile interop vector test. Today each side only tests
-   itself, which is how the nonce mismatch survived.
+2. Put a desktop<->mobile ciphertext test in CI. It was checked by hand on
+   2026-12-04; each suite still only tests itself.
 3. Mobile P2P Ed25519 (or HMAC) signed signaling matching desktop device_trust.
 4. Interactive pairing UI (or document TOFU as intentional).
-5. Rate-limit updateOwnPassword; add cookie Secure/SameSite + forward-headers.
-6. Mobile fragment count + wire-byte caps matching desktop.
-7. iOS CI if certificates available; release provenance on tags.
-8. Drop style-src unsafe-inline after scrubbing inline styles.
+5. Rate-limit updateOwnPassword.
+6. iOS CI if certificates available; release provenance on tags.
+7. Drop style-src unsafe-inline after scrubbing inline styles.
 
 Verify: scripts/check-versions.py, desktop unittest, mobile jest, mvnw test.
 Cross-test: encrypted v2 clipboard desktop<->mobile on P2S, on real devices.
