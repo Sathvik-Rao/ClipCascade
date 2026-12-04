@@ -13,6 +13,7 @@ import {
   unwrapInbound,
   buildTransportFrame,
   extractTransportEnvelope,
+  isValidPeerId,
 } from '../protocolV2';
 
 // Reproduces ClipCascadeController.sendPrivateMessage: the server rebuilds the
@@ -320,5 +321,18 @@ describe('protocolV2', () => {
     await expect(unwrap(env, {localDeviceId: 'sender'})).rejects.toThrow(
       /self-originated/,
     );
+  });
+});
+
+describe('isValidPeerId', () => {
+  test('accepts server-assigned UUIDs and simple IDs', () => {
+    expect(isValidPeerId('6f1c1d2e-3b4a-4c5d-8e6f-708192a3b4c5')).toBe(true);
+    expect(isValidPeerId('b-remote')).toBe(true);
+  });
+
+  test('refuses non-strings, empty, oversized, and punctuated IDs', () => {
+    for (const id of [null, undefined, 7, {}, '', 'a'.repeat(129), 'a b', 'a/b', 'a.b', 'é']) {
+      expect(isValidPeerId(id)).toBe(false);
+    }
   });
 });

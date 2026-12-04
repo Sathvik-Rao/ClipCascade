@@ -153,3 +153,35 @@ export function validateWebSocketUrl(inputUrl) {
   const origin = validateServerUrl(`${secure ? 'https' : 'http'}://${match[2]}`);
   return origin.replace(/^http/, 'ws') + path;
 }
+
+// Hosts a donation link from the remote project metadata may open.
+export const DONATE_HOSTS = new Set([
+  'github.com',
+  'buymeacoffee.com',
+  'ko-fi.com',
+  'paypal.com',
+  'www.paypal.com',
+  'liberapay.com',
+  'patreon.com',
+  'opencollective.com',
+]);
+
+/**
+ * Return the donation URL from remote metadata only when it is an https link
+ * to an allowlisted host, otherwise null. Parsed with a strict pattern rather
+ * than React Native's URL polyfill: no credentials, port, or backslash may
+ * appear before the path, so the host checked is the host Android opens.
+ *
+ * @param {unknown} value
+ * @returns {string|null}
+ */
+export function allowedDonateUrl(value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  const match = /^https:\/\/([A-Za-z0-9.-]+)(?:[/?#][^\s\\]*)?$/.exec(value);
+  if (!match || !DONATE_HOSTS.has(match[1].toLowerCase())) {
+    return null;
+  }
+  return value;
+}

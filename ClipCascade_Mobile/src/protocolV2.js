@@ -286,6 +286,10 @@ export function isValidFragmentMetadata(metadata, payload, fragmentSize) {
   return typeof payload === 'string' && payload.length <= fragmentSize * 2;
 }
 
+// Peer IDs come from the signaling server and key the P2P peer tables.
+const PEER_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+export const isValidPeerId = id => typeof id === 'string' && PEER_ID_RE.test(id);
+
 export const isSelfOriginatedRejection = error =>
   error?.message === SELF_ORIGINATED_MESSAGE;
 

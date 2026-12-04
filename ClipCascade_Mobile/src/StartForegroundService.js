@@ -19,14 +19,16 @@ import {checkForUpdates} from './UpdateChecker';
 import {downloadDirectoryLabel} from './DownloadDirectory';
 import {webSocketErrorMessage, webSocketCloseMessage} from './WebSocketStatus';
 import {isClipboardSyncEnabled} from './DevicePreferences';
-import {readClipboardBytes, fileUris, encodeFiles, deliverPendingShare} from './FileTransfer';
+import {readClipboardBytes, fileUris, encodeFiles, deliverPendingShare,
+  assertSafeInboundFileNames} from './FileTransfer';
 import {acquireServiceRun, serviceRun} from './ServiceLifecycle';
 import {deactivateStompClient} from './StompShutdown';
 import {StompSocket} from './StompSocket';
 import {validateWebSocketUrl} from './networkPolicy';
 import * as binary from './BinaryProtocol';
 import {normalizeReceiveLimit, receiveLimitHeader, allowsContentSize, metadataContentSize,
-  receiveCapabilityMessage, readReceiveCapability, base64ContentSize} from './TransferLimits';
+  receiveCapabilityMessage, readReceiveCapability, base64ContentSize,
+  allowsP2PFragmentCount} from './TransferLimits';
 import {fragmentClipboard, yieldClipboardEvents, ClipboardJobs, ClipboardSuperseded,
   isClipboardSuperseded, sendSharedClipboardFragments, acceptsClipboardFragment,
   ClipboardRevisionGate, serializeClipboardMessages,
@@ -48,6 +50,7 @@ import {
   classifyDataChannelMessage,
   isSelfOriginatedRejection,
   isValidFragmentMetadata,
+  isValidPeerId,
   MAX_RECEIVING_FRAGMENTS,
 } from './protocolV2';
 
@@ -641,6 +644,11 @@ module.exports = async (inputData = null) => {
                     );
                   }
 
+                  // Measured from the encoded payload: oversized content is
+                  // rejected before hashing decodes it.
+                  if (!(await validateClipboardSize(cb, type_, 'Inbound'))) return;
+                  if (type_ === 'files') assertSafeInboundFileNames(cb);
+
                   // hash clipboard content
                   const hcb = await hashCB(cb, type_);
                   checkClipboardJob(generation);
@@ -652,32 +660,29 @@ module.exports = async (inputData = null) => {
                     checkClipboardJob(generation);
                     previous_clipboard_content_hash = hcb;
 
-                    // validate clipboard size
-                    if (await validateClipboardSize(cb, type_, 'Inbound')) {
-                      if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
-                        return;
-                      }
+                    if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
+                      return;
+                    }
+                    checkClipboardJob(generation);
+                    await NativeBridgeModule.discardPendingShare();
+                    checkClipboardJob(generation);
+                    // set clipboard content
+                    if (type_ === 'text') {
+                      await NativeBridgeModule.copyTextToClipboard(cb);
+                    } else if (type_ === 'image') {
+                      block_image_once = true;
+                      await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
+                        binary.legacyContent(cb, type_),
+                      );
+                    } else if (type_ === 'files') {
+                      await showFilesDownloadNotification(cb);
                       checkClipboardJob(generation);
-                      await NativeBridgeModule.discardPendingShare();
-                      checkClipboardJob(generation);
-                      // set clipboard content
-                      if (type_ === 'text') {
-                        await NativeBridgeModule.copyTextToClipboard(cb);
-                      } else if (type_ === 'image') {
-                        block_image_once = true;
-                        await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                          binary.legacyContent(cb, type_),
-                        );
-                      } else if (type_ === 'files') {
-                        await showFilesDownloadNotification(cb);
-                        checkClipboardJob(generation);
 
-                        files_in_memory = cb;
-                        await setDataInAsyncStorage(
-                          'filesAvailableToDownload',
-                          'true',
-                        );
-                      }
+                      files_in_memory = cb;
+                      await setDataInAsyncStorage(
+                        'filesAvailableToDownload',
+                        'true',
+                      );
                     }
                   }
                   await clearShareFailure(generation);
@@ -887,8 +892,11 @@ module.exports = async (inputData = null) => {
           // p2p variables
           let myPeerId = null; // Your assigned peer ID from server
           let peers = new Set(); // Current set of known peer IDs in the "room"
-          let peerConnections = {}; // Map: peerId -> RTCPeerConnection
-          let dataChannels = {};
+          // Peer tables are keyed by server-supplied peer IDs. Null-prototype
+          // objects keep an ID such as "__proto__" or "constructor" an ordinary key.
+          const peerTable = () => Object.create(null);
+          let peerConnections = peerTable(); // Map: peerId -> RTCPeerConnection
+          let dataChannels = peerTable();
           const peerReceiveLimits = new Map(); // Map: peerId -> original-content byte limit (null means unlimited)
           isShareTransportReady = () => run.isCurrent() && Object.values(dataChannels).some(channel => channel.readyState === 'open');
           let liveConnectionsCount = 0; // Track open DataChannels
@@ -896,11 +904,11 @@ module.exports = async (inputData = null) => {
           let p2pShuttingDown = false;
           let signalingStopped = false;
           let signalingReconnectTimer = null;
-          const peerOpChains = {};
-          const peerRetryAttempts = {};
-          const peerConnectionDeadlines = {};
+          const peerOpChains = peerTable();
+          const peerRetryAttempts = peerTable();
+          const peerConnectionDeadlines = peerTable();
           const pendingIce = new WeakMap();
-          const dataChannelHeartbeatTimers = {};
+          const dataChannelHeartbeatTimers = peerTable();
           const P2P_DC_KEEPALIVE_JSON = receiveCapabilityMessage(localReceiveLimit);
 
           // Fragment variables
@@ -1051,7 +1059,7 @@ module.exports = async (inputData = null) => {
                   }
                 }
               }
-              dataChannels = {};
+              dataChannels = peerTable();
 
               for (const [, pc] of Object.entries(peerConnections)) {
                 if (pc) {
@@ -1065,7 +1073,7 @@ module.exports = async (inputData = null) => {
                   }
                 }
               }
-              peerConnections = {};
+              peerConnections = peerTable();
 
               for (const id of Object.keys(peerRetryAttempts)) {
                 delete peerRetryAttempts[id];
@@ -1125,8 +1133,15 @@ module.exports = async (inputData = null) => {
                 if (!current()) return;
                 try {
                   const data = JSON.parse(event.data);
+                  if (['OFFER', 'ANSWER', 'ICE_CANDIDATE'].includes(data?.type) &&
+                      !isValidPeerId(data.fromPeerId)) {
+                    return;
+                  }
                   switch (data.type) {
                     case 'ASSIGNED_ID':
+                      if (!isValidPeerId(data.peerId)) {
+                        throw new Error('Signaling server assigned an invalid peer ID');
+                      }
                       if (myPeerId && myPeerId !== data.peerId) {
                         await cleanupPeerConnections();
                       }
@@ -1455,27 +1470,28 @@ module.exports = async (inputData = null) => {
               if (!acceptsClipboardFragment(metadata, receivingFragments, discardedFragments)) return;
               // Check if the payload exceeds the maximum size: first layer protection
               const announcedSize = metadataContentSize(metadata);
-              if (!allowsContentSize(localReceiveLimit, announcedSize)) {
+              const sizeLimitMessage = !allowsContentSize(localReceiveLimit, announcedSize)
+                ? `${announcedSize} bytes exceeds ${max_clipboard_size_local_limit_bytes} bytes`
+                : metadata != null && !allowsP2PFragmentCount(localReceiveLimit, metadata.totalFragments, FRAGMENT_SIZE)
+                  ? `${metadata.totalFragments} fragments cannot fit ${max_clipboard_size_local_limit_bytes} bytes`
+                  : null;
+              if (sizeLimitMessage != null) {
                 if (metadata?.id) {
                   delete receivingFragments[metadata.id];
                   discardFragment(metadata.id);
                 }
                 if (!Object.keys(receivingFragments).length) receivingFragmentStats = null;
-                p2pMsg = `⚠️ Content size limit exceeded: ${announcedSize} bytes exceeds ${max_clipboard_size_local_limit_bytes} bytes`;
+                p2pMsg = `⚠️ Content size limit exceeded: ${sizeLimitMessage}`;
                 await p2pStatusMessageChanged();
                 return;
               }
 
+              // Local state is cancelled or cleared only once the envelope is
+              // authenticated. Until then a transfer just remembers the
+              // generation it started in, so a newer local action supersedes it.
               const hasEntry = id => Object.prototype.hasOwnProperty.call(receivingFragments, id);
-              let generation = metadata && hasEntry(metadata.id) ? receivingFragments[metadata.id].generation : undefined;
-              if (metadata == null || (metadata.index === 0 && generation == null)) {
-                generation = clipboardJobs.cancel();
-                await resetSendingFragmentId();
-                checkClipboardJob(generation);
-                await clearFiles(true);
-              }
-              checkClipboardJob(generation);
-              await clearShareFailure(generation);
+              let generation = metadata && hasEntry(metadata.id)
+                ? receivingFragments[metadata.id].generation : clipboardJobs.generation;
               checkClipboardJob(generation);
 
               // Fragmented message handling
@@ -1531,8 +1547,6 @@ module.exports = async (inputData = null) => {
               }
 
               checkClipboardJob(generation);
-              await clearFiles();
-              checkClipboardJob(generation);
 
               // The reassembled wire must be a whole v2 envelope. Only the
               // type bound inside it is authoritative, never the frame's.
@@ -1547,39 +1561,50 @@ module.exports = async (inputData = null) => {
               const type_ = unwrapped.type;
 
               checkClipboardJob(generation);
+              // Measured from the encoded payload: oversized content is
+              // rejected before hashing decodes it.
+              if (!(await validateClipboardSize(cb, type_, 'Inbound'))) {
+                if (!Object.keys(receivingFragments).length) receivingFragmentStats = null;
+                return;
+              }
+              if (type_ === 'files') assertSafeInboundFileNames(cb);
+
               // hash clipboard content
               const hcb = await hashCB(cb, type_);
               checkClipboardJob(generation);
               if (await newCB(hcb)) {
+                generation = clipboardJobs.cancel();
+                await resetSendingFragmentId();
+                checkClipboardJob(generation);
+                await clearFiles();
+                checkClipboardJob(generation);
+                await clearShareFailure(generation);
+                checkClipboardJob(generation);
                 previous_clipboard_content_hash = hcb;
 
                 await resetReceivingFragments();
-                // validate clipboard size
-                if (await validateClipboardSize(cb, type_, 'Inbound')) {
-                  if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
-                    await resetReceivingFragments();
-                    return;
-                  }
-                  await NativeBridgeModule.discardPendingShare();
+                if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
+                  return;
+                }
+                await NativeBridgeModule.discardPendingShare();
+                checkClipboardJob(generation);
+                // set clipboard content
+                if (type_ === 'text') {
+                  await NativeBridgeModule.copyTextToClipboard(cb);
+                } else if (type_ === 'image') {
+                  block_image_once = true;
+                  await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
+                    binary.legacyContent(cb, type_),
+                  );
+                } else if (type_ === 'files') {
+                  await showFilesDownloadNotification(cb);
                   checkClipboardJob(generation);
-                  // set clipboard content
-                  if (type_ === 'text') {
-                    await NativeBridgeModule.copyTextToClipboard(cb);
-                  } else if (type_ === 'image') {
-                    block_image_once = true;
-                    await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                      binary.legacyContent(cb, type_),
-                    );
-                  } else if (type_ === 'files') {
-                    await showFilesDownloadNotification(cb);
-                    checkClipboardJob(generation);
 
-                    files_in_memory = cb;
-                    await setDataInAsyncStorage(
-                      'filesAvailableToDownload',
-                      'true',
-                    );
-                  }
+                  files_in_memory = cb;
+                  await setDataInAsyncStorage(
+                    'filesAvailableToDownload',
+                    'true',
+                  );
                 }
               }
               await clearShareFailure(generation);
@@ -1596,11 +1621,12 @@ module.exports = async (inputData = null) => {
            * For each peer, create a PeerConnection if we don't have one yet.
            */
           const handlePeerList = async peerList => {
+            const validPeers = Array.isArray(peerList) ? peerList.filter(isValidPeerId) : [];
             if (!myPeerId) {
-              pendingPeerList = Array.isArray(peerList) ? [...peerList] : [];
+              pendingPeerList = validPeers;
               return;
             }
-            const updatedPeers = new Set(peerList);
+            const updatedPeers = new Set(validPeers);
             peers = updatedPeers;
             await removeStalePeers(updatedPeers);
 

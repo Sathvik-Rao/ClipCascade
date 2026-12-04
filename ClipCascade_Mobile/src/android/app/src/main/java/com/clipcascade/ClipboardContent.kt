@@ -28,9 +28,13 @@ data class ClipboardContent(val type: String, val values: List<String>) {
             val items = (0 until clip.itemCount).map { clip.getItemAt(it) }
             // A content/file URI identifies an attachment. A web link accompanying
             // text does not turn copied text into a file transfer.
-            val uris = items.mapNotNull { it.uri }
+            val attachments = items.mapNotNull { it.uri }
                 .filter { it.scheme == "content" || it.scheme == "file" }
-            if (uris.isNotEmpty()) {
+            if (attachments.isNotEmpty()) {
+                // This also skips the app's own FileProvider image, written after an
+                // inbound transfer: there is nothing to share back.
+                val uris = attachments.filter(AttachmentPolicy::isReadableAttachment)
+                if (uris.isEmpty()) return null
                 val image = uris.size == 1 && isImage(
                     uris.first(), resolver, clip.description.hasMimeType("image/*")
                 )
@@ -52,12 +56,15 @@ data class ClipboardContent(val type: String, val values: List<String>) {
             } else {
                 listOfNotNull(intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))
             }
-            val uris = streams.ifEmpty {
+            val offered = streams.ifEmpty {
                 intent.clipData?.let { clip ->
                     (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri }
                 }.orEmpty()
             }.distinct()
-            if (uris.isNotEmpty()) {
+            if (offered.isNotEmpty()) {
+                // Offered attachments that may not be read reject the share outright.
+                val uris = offered.filter(AttachmentPolicy::isReadableAttachment)
+                if (uris.isEmpty()) return null
                 // ACTION_SEND_MULTIPLE deliberately transfers images as files.
                 val image = intent.action == Intent.ACTION_SEND && uris.size == 1 &&
                     isImage(uris.first(), resolver, intent.type?.startsWith("image/") == true)

@@ -12,6 +12,22 @@ export const allowsContentSize = (limit, size) => !validContentSize(limit) || !v
 // older receivers retain their existing behavior.
 export const metadataContentSize = metadata => validContentSize(metadata?.contentSizeBytes) ? metadata.contentSizeBytes : null;
 
+// Upper bound on the serialized P2P envelope that can carry `limit` original
+// bytes. JSON escaping can grow text up to six times and encryption
+// Base64-encodes that again, so eight times the content covers every content
+// type; the allowance covers envelope fields and file names.
+export const P2P_WIRE_ALLOWANCE_BYTES = 1024 * 1024;
+export const p2pWireLimit = limit =>
+  validContentSize(limit) ? limit * 8 + P2P_WIRE_ALLOWANCE_BYTES : null;
+
+// Senders cut the wire into fragments of `fragmentSize` UTF-8 bytes and end
+// each on a character boundary, so every fragment but the last carries at
+// least fragmentSize - 3 bytes. A larger count cannot fit the local limit.
+export function allowsP2PFragmentCount(limit, totalFragments, fragmentSize) {
+  const wire = p2pWireLimit(limit);
+  return wire == null || (totalFragments - 1) * (fragmentSize - 3) < wire;
+}
+
 // CCB1 content is not wrapped in a protocol v2 envelope, so this client does
 // not advertise it: peers then send JSON, which carries the v2 envelope.
 export function receiveCapabilityMessage(limit, transferFormats = []) {

@@ -18,7 +18,12 @@ import {
 import {validateWebSocketUrl} from '../networkPolicy';
 import {discoverServer} from '../ServerDiscovery';
 import {StompSocket} from '../StompSocket';
-import {receiveCapabilityMessage} from '../TransferLimits';
+import {
+  allowsP2PFragmentCount,
+  p2pWireLimit,
+  receiveCapabilityMessage,
+} from '../TransferLimits';
+import {assertSafeInboundFileNames, isSafeFileName} from '../FileTransfer';
 import {getSecret} from '../AsyncStorageManagement';
 
 const UUID = '0f8fad5b-d9cb-469f-a165-70867728950e';
@@ -312,5 +317,86 @@ describe('Keystore-wrapped rows from the upstream build', () => {
     await expect(getSecret('csrf_token')).resolves.toBeNull();
     expect(await AsyncStorage.getItem('csrf_token')).toBeNull();
     expect(Keychain.__store.has('ClipCascade/csrf_token')).toBe(false);
+  });
+});
+
+describe('P2P fragment count against the local receive limit', () => {
+  const FRAGMENT_SIZE = 15360;
+
+  test('an unlimited receiver accepts any count the protocol allows', () => {
+    expect(p2pWireLimit(null)).toBeNull();
+    expect(allowsP2PFragmentCount(null, MAX_RECEIVING_FRAGMENTS, FRAGMENT_SIZE)).toBe(true);
+  });
+
+  test('a sender within the limit is never refused', () => {
+    const limit = 4 * 1024 * 1024;
+    // Worst case for an honest sender: the largest wire for this limit, cut
+    // into fragments that each lost three bytes to a character boundary.
+    const fragments = Math.ceil(p2pWireLimit(limit) / (FRAGMENT_SIZE - 3));
+    expect(allowsP2PFragmentCount(limit, fragments, FRAGMENT_SIZE)).toBe(true);
+  });
+
+  test('a count that cannot fit a small limit is refused before buffering', () => {
+    expect(allowsP2PFragmentCount(1024, MAX_RECEIVING_FRAGMENTS, FRAGMENT_SIZE)).toBe(false);
+    expect(allowsP2PFragmentCount(1024, 2, FRAGMENT_SIZE)).toBe(true);
+  });
+});
+
+describe('inbound file names', () => {
+  test('plain names are accepted', () => {
+    for (const name of ['report.pdf', '.env', 'a..b', 'résumé (1).txt', 'x'.repeat(255)]) {
+      expect(isSafeFileName(name)).toBe(true);
+    }
+  });
+
+  test('paths, dot names, control characters, and long names are refused', () => {
+    for (const name of [
+      '', '.', '..', '../evil', 'a/b', 'a\\b', 'nul\u0000.txt', 'line\nbreak',
+      'del\u007f', 'c1\u0085', 'x'.repeat(256), 7,
+    ]) {
+      expect(isSafeFileName(name)).toBe(false);
+    }
+  });
+
+  test('a file list with one unsafe name is refused as a whole', () => {
+    expect(() => assertSafeInboundFileNames(JSON.stringify({'ok.txt': 'aGk=', '../x': 'aGk='})))
+      .toThrow('unsafe file name');
+    expect(() => assertSafeInboundFileNames('[]')).toThrow('invalid file list');
+    expect(() => assertSafeInboundFileNames(JSON.stringify({'ok.txt': 'aGk='}))).not.toThrow();
+  });
+});
+
+describe('update checks', () => {
+  const load = () => {
+    let checker;
+    jest.isolateModules(() => {
+      checker = require('../UpdateChecker');
+    });
+    return checker;
+  };
+
+  beforeEach(async () => {
+    await AsyncStorage.clear();
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      json: async () => ({android: '0.0.1'}),
+    }));
+  });
+
+  test('nothing is requested while update notifications are off', async () => {
+    await AsyncStorage.setItem('update_notifications', JSON.stringify('false'));
+    const {checkForUpdates} = load();
+    await checkForUpdates({force: true});
+    expect(global.fetch).not.toHaveBeenCalled();
+  });
+
+  test('the version manifest and release page belong to this project', async () => {
+    const {checkForUpdates, RELEASE_URL} = load();
+    await checkForUpdates({force: true});
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(global.fetch.mock.calls[0][0]).toBe(
+      'https://raw.githubusercontent.com/Sathvik-Rao/ClipCascade/main/version.json',
+    );
+    expect(RELEASE_URL).toBe('https://github.com/Sathvik-Rao/ClipCascade/releases/latest');
   });
 });

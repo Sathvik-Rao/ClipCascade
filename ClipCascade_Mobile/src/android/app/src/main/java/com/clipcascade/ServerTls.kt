@@ -4,6 +4,7 @@ import com.facebook.react.modules.network.CustomClientBuilder
 import com.facebook.react.modules.network.NetworkingModule
 import com.facebook.react.modules.websocket.WebSocketModule
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.Socket
 import java.security.KeyStore
 import java.security.SecureRandom
@@ -16,6 +17,7 @@ import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 import okhttp3.ConnectionPool
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.Interceptor
 import okhttp3.OkHttpClient
 import okhttp3.Protocol
 
@@ -32,14 +34,40 @@ internal object ServerTls {
     @Volatile private var configuration: Configuration? = null
 
     fun install() {
-        NetworkingModule.setCustomClientBuilder(CustomClientBuilder { builder -> applyTo(builder) })
+        // fetch keeps following redirects because form login depends on them,
+        // but only within the origin that was requested.
+        NetworkingModule.setCustomClientBuilder(CustomClientBuilder { builder ->
+            applyTo(builder)
+            builder.followSslRedirects(false).addNetworkInterceptor(sameOriginRedirects)
+        })
         // The P2P signaling socket URL is checked against the network policy in
-        // JavaScript; its handshake must not follow a redirect elsewhere. fetch
-        // keeps following redirects because form login depends on them.
+        // JavaScript; its handshake must not follow a redirect elsewhere.
         WebSocketModule.setCustomClientBuilder(CustomClientBuilder { builder ->
             applyTo(builder)
             builder.followRedirects(false).followSslRedirects(false)
         })
+    }
+
+    // A redirect to another scheme, host or port would carry the login form,
+    // CSRF token and cookies away from the server the user configured (or
+    // downgrade HTTPS to HTTP). Fail the request instead of following it.
+    // ProtocolException is not retried on another route.
+    private val sameOriginRedirects = Interceptor { chain ->
+        val request = chain.request()
+        val response = chain.proceed(request)
+        if (response.isRedirect) {
+            val target = response.header("Location")?.let { request.url.resolve(it) }
+            val from = request.url
+            if (target != null &&
+                (target.scheme != from.scheme || target.host != from.host || target.port != from.port)) {
+                response.close()
+                throw ProtocolException(
+                    "Refused redirect from ${from.scheme}://${from.host}:${from.port} " +
+                        "to ${target.scheme}://${target.host}:${target.port}"
+                )
+            }
+        }
+        response
     }
 
     internal fun applyTo(builder: OkHttpClient.Builder) {

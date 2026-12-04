@@ -43,6 +43,8 @@ import android.util.Base64OutputStream
 class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     companion object {
+        private const val MAX_CLIPBOARD_IMAGE_PIXELS = 40_000_000L
+
         // Shared across module reloads: startup cleanup must also protect files
         // owned by another live module in this process, including finished streams.
         private val cipherFileLock = Any()
@@ -291,13 +293,8 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         try {
             val trimmedUri = contentUri.trim()
             val uri = Uri.parse(trimmedUri)
+            AttachmentPolicy.requireReadableAttachment(uri)
             var size: Long = -1
-            if (uri.scheme == "file") {
-                val file = File(requireNotNull(uri.path))
-                require(file.isFile && file.canRead()) { "Unreadable file: $uri" }
-                promise.resolve(file.length().toString())
-                return
-            }
             val projection = arrayOf(OpenableColumns.SIZE)
 
             try {
@@ -333,10 +330,7 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         try {
             val trimmedUri = contentUri.trim()
             val uri = Uri.parse(trimmedUri)
-            if (uri.scheme == "file") {
-                promise.resolve(File(requireNotNull(uri.path)).name)
-                return
-            }
+            AttachmentPolicy.requireReadableAttachment(uri)
             var fileName: String? = null
             val projection = arrayOf(OpenableColumns.DISPLAY_NAME)
             try {
@@ -477,7 +471,9 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
                     if (value.first != generation) { value.second.close(); true } else false
                 }
                 if (generation != clipboardReadGeneration.get()) throw java.io.InterruptedIOException()
-                val stream = reactApplicationContext.contentResolver.openInputStream(Uri.parse(uri.trim()))
+                val attachment = Uri.parse(uri.trim())
+                AttachmentPolicy.requireReadableAttachment(attachment)
+                val stream = reactApplicationContext.contentResolver.openInputStream(attachment)
                     ?: throw IOException("Cannot open attachment")
                 val id = (++nextAttachmentStream).toString()
                 attachmentStreams[id] = generation to stream
@@ -537,6 +533,7 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
             checkCurrent()
             val trimmedUri = contentUri.trim()
             val uri = Uri.parse(trimmedUri)
+            AttachmentPolicy.requireReadableAttachment(uri)
             reactApplicationContext.contentResolver.openInputStream(uri)?.use { inputStream ->
                 val output = ByteArrayOutputStream()
                 Base64OutputStream(output, Base64.DEFAULT).use { encoder ->
@@ -562,20 +559,27 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     }
 
     fun convertAnySupportedImageToPng(imageBytes: ByteArray): ByteArray? {
-        // 1. Decode to a Bitmap
-        val bitmap: Bitmap? = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
-
-        if (bitmap == null) {
-            // The data might be corrupted or in an unsupported format
-            return null
+        // A small compressed image can declare huge dimensions. Read the header
+        // first and downsample anything above the pixel cap before allocating.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sampleSize = 1
+        while ((bounds.outWidth.toLong() / sampleSize) * (bounds.outHeight.toLong() / sampleSize) >
+            MAX_CLIPBOARD_IMAGE_PIXELS) {
+            sampleSize *= 2
         }
+        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        // The data might be corrupted or in an unsupported format
+        val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options) ?: return null
 
-        // 2. Compress as PNG into an in-memory stream
-        val outputStream = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream) // 100% quality
-        
-        // 3. Retrieve the PNG bytes
-        return outputStream.toByteArray()
+        return try {
+            val outputStream = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
+            outputStream.toByteArray()
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     private fun writeAndroidClipboard(clipData: ClipData, contentType: String, promise: Promise) {
@@ -766,6 +770,7 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
                 ?: throw IllegalArgumentException("Invalid directory URI: $uri")
 
             for ((fileName, base64Data) in fileMap) {
+                require(AttachmentPolicy.isSafeFileName(fileName)) { "Unsafe file name" }
                 // Decode the Base64 string to raw bytes
                 val decodedBytes = Base64.decode(base64Data, Base64.DEFAULT)
 

@@ -14,6 +14,13 @@ import AesGcmCrypto from 'react-native-aes-gcm-crypto';
 import {RTCPeerConnection} from 'react-native-webrtc';
 import {setDataInAsyncStorage} from '../AsyncStorageManagement';
 import {buildTransportFrame, wrapOutbound} from '../protocolV2';
+import {contentParts} from '../BinaryProtocol';
+
+// Spy on the step that decodes inbound attachments (hashing goes through it).
+jest.mock('../BinaryProtocol', () => {
+  const actual = jest.requireActual('../BinaryProtocol');
+  return {...actual, contentParts: jest.fn(actual.contentParts)};
+});
 
 jest.mock('@stomp/stompjs', () => {
   const clients = [];
@@ -62,10 +69,10 @@ const waitFor = async (condition, timeout = 5000) => {
 };
 const settle = () => new Promise(resolve => setTimeout(resolve, 50));
 
-const peerEnvelope = (payload, counter, deviceId = 'peer-device') =>
+const peerEnvelope = (payload, counter, deviceId = 'peer-device', type = 'text') =>
   wrapOutbound({
     payload,
-    type: 'text',
+    type,
     cipherEnabled: true,
     hashedPassword: KEY,
     store: {device_id: deviceId, send_counter: counter - 1},
@@ -152,6 +159,7 @@ describe('P2S service', () => {
       websocket_url: 'wss://clip.example.com/clipsocket',
       cipher_enabled: 'true',
       maxsize: '1048576',
+      max_clipboard_size_local_limit_bytes: '1024',
     });
     const {__clients} = require('@stomp/stompjs');
     await waitFor(() => __clients[0]?.subscriptions.length === 1);
@@ -256,6 +264,45 @@ describe('P2S service', () => {
     expect(JSON.parse(envelope.payload).bound).toBe(true);
   });
 
+  test('an oversized inbound image is rejected before it is decoded', async () => {
+    // No relay size hint: the check must run on the decrypted envelope.
+    const image = crypto.randomBytes(4096).toString('base64');
+    const envelope = await peerEnvelope(image, 20, 'peer-device', 'image');
+    contentParts.mockClear();
+    await deliver({
+      headers: {},
+      body: JSON.stringify(buildTransportFrame(envelope, 'image')),
+    });
+    await waitFor(() => /Inbound clipboard ignored: size \(4096 bytes\)/.test(flags.wsStatusMessage || ''));
+    expect(AesGcmCrypto.decrypt).toHaveBeenCalled();
+    expect(contentParts).not.toHaveBeenCalled();
+    expect(bridge.copyBase64ImageToClipboardUsingCache).not.toHaveBeenCalled();
+  });
+
+  test('an inbound image within the limit is decoded and applied', async () => {
+    const image = crypto.randomBytes(256).toString('base64');
+    const envelope = await peerEnvelope(image, 21, 'peer-device', 'image');
+    contentParts.mockClear();
+    bridge.copyBase64ImageToClipboardUsingCache.mockClear();
+    await deliver({
+      headers: {},
+      body: JSON.stringify(buildTransportFrame(envelope, 'image')),
+    });
+    await waitFor(() => bridge.copyBase64ImageToClipboardUsingCache.mock.calls.length === 1);
+    expect(contentParts).toHaveBeenCalled();
+  });
+
+  test('inbound files with an unsafe name are refused', async () => {
+    const files = JSON.stringify({'../escape.txt': Buffer.from('hi').toString('base64')});
+    const envelope = await peerEnvelope(files, 22, 'peer-device', 'files');
+    await deliver({
+      headers: {},
+      body: JSON.stringify(buildTransportFrame(envelope, 'files')),
+    });
+    await waitFor(() => /unsafe file name/.test(flags.wsStatusMessage || ''));
+    expect(flags.filesAvailableToDownload).not.toBe('true');
+  });
+
   test('a clipboard echo of our own write is not sent', async () => {
     DeviceEventEmitter.emit('onClipboardChange', {
       content: 'echoed text',
@@ -314,6 +361,7 @@ describe('P2P service', () => {
       websocket_url: 'wss://clip.example.com/p2psignaling',
       cipher_enabled: 'true',
       maxsize: '-1',
+      max_clipboard_size_local_limit_bytes: '1024',
     });
     await waitFor(() => sockets.length === 1);
     signaling = sockets[0];
@@ -431,4 +479,62 @@ describe('P2P service', () => {
     expect(envelope.v).toBe(2);
     expect(JSON.parse(envelope.payload).bound).toBe(true);
   });
+
+  test('an unauthenticated first fragment leaves received files in place', async () => {
+    const files = JSON.stringify({'kept.txt': Buffer.from('kept').toString('base64')});
+    const wire = JSON.stringify(await peerEnvelope(files, 10, 'peer-device', 'files'));
+    await receive(
+      JSON.stringify({
+        payload: wire,
+        type: 'files',
+        metadata: {id: UUID.replace('6f', '9f'), isFragmented: false, index: 0, totalFragments: 1},
+      }),
+    );
+    await waitFor(() => flags.filesAvailableToDownload === 'true');
+
+    // Opens a transfer that never authenticates.
+    await receive(
+      JSON.stringify({
+        payload: 'not an envelope',
+        type: 'files',
+        metadata: {id: UUID.replace('6f', 'af'), isFragmented: true, index: 0, totalFragments: 2},
+      }),
+    );
+    await settle();
+
+    bridge.saveBase64Files = jest.fn(async () => 'saved');
+    flags.downloadFiles = 'true';
+    await waitFor(() => bridge.saveBase64Files.mock.calls.length === 1);
+    expect(Object.keys(JSON.parse(bridge.saveBase64Files.mock.calls[0][1]))).toEqual(['kept.txt']);
+  });
+
+  test('a fragment count that cannot fit the local limit is refused', async () => {
+    await receive(
+      JSON.stringify({
+        payload: 'x',
+        type: 'text',
+        metadata: {id: UUID.replace('6f', 'bf'), isFragmented: true, index: 0, totalFragments: 4096},
+      }),
+    );
+    await waitFor(() => /4096 fragments cannot fit 1024 bytes/.test(flags.p2pStatusMessage || ''));
+  });
+
+  test('peer IDs from the signaling server are validated before use', async () => {
+    const created = RTCPeerConnection.mock.calls.length;
+    await signaling.onmessage({
+      data: JSON.stringify({
+        type: 'PEER_LIST',
+        peers: ['a-local', 'b-remote', '__proto__', 'bad id!', {id: 1}],
+      }),
+    });
+    await signaling.onmessage({
+      data: JSON.stringify({type: 'OFFER', fromPeerId: '../x', offer: {type: 'offer', sdp: 'v=0'}}),
+    });
+    await settle();
+    // Only "__proto__" is new and well-formed; it stays an ordinary table key.
+    expect(RTCPeerConnection.mock.calls.length).toBe(created + 1);
+    expect(flags.wsStatusMessage).toBe('✅ Connected');
+    expect({}.signalingState).toBeUndefined();
+  });
 });
+

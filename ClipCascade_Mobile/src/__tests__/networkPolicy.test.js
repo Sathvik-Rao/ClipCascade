@@ -2,7 +2,11 @@
  * @format
  */
 
-import {isPrivateOrMeshHost, validateServerUrl} from '../networkPolicy';
+import {
+  allowedDonateUrl,
+  isPrivateOrMeshHost,
+  validateServerUrl,
+} from '../networkPolicy';
 
 describe('networkPolicy (Tailscale / private mesh)', () => {
   test('allows Tailscale CGNAT and MagicDNS', () => {
@@ -109,5 +113,36 @@ describe('networkPolicy (Tailscale / private mesh)', () => {
         /insecure HTTP/,
       );
     });
+  });
+});
+
+describe('donation link allowlist', () => {
+  test('accepts the upstream PayPal funding link and other listed hosts', () => {
+    const paypal =
+      'https://www.paypal.com/donate/?business=SKHQU2CL3TCLN&no_recurring=0&item_name=Support+Sathvik-Rao%27s+open+source+work&currency_code=USD';
+    expect(allowedDonateUrl(paypal)).toBe(paypal);
+    expect(allowedDonateUrl('https://github.com/sponsors/someone')).toBe(
+      'https://github.com/sponsors/someone',
+    );
+    expect(allowedDonateUrl('https://ko-fi.com')).toBe('https://ko-fi.com');
+  });
+
+  test('refuses other schemes, hosts, and authority tricks', () => {
+    for (const url of [
+      null,
+      42,
+      'http://www.paypal.com/donate',
+      'mailto:donate@example.com',
+      'intent://scan/#Intent;scheme=zxing;end',
+      'https://evil.example/www.paypal.com',
+      'https://www.paypal.com.evil.example/donate',
+      'https://github.com@evil.example/',
+      'https://github.com:8443/sponsors',
+      'https://github.com\\@evil.example/',
+      'https://github.com/x y',
+      ' https://github.com/sponsors',
+    ]) {
+      expect(allowedDonateUrl(url)).toBeNull();
+    }
   });
 });

@@ -45,7 +45,7 @@ import {
   clearSecrets,
 } from './AsyncStorageManagement';
 import StartForegroundService from './StartForegroundService';
-import {validateServerUrl} from './networkPolicy';
+import {allowedDonateUrl, validateServerUrl} from './networkPolicy';
 import {stopServiceRun} from './ServiceLifecycle';
 import {serviceStatus} from './ServiceStatus';
 import {LIMIT_UNITS, NO_LOCAL_LIMIT, formatClipboardLimit, parseClipboardLimit} from './ClipboardLimit';
@@ -586,7 +586,7 @@ export default function App() {
           }
           const data = await response.json();
           if (data) {
-            setDonateUrl(data.funding);
+            setDonateUrl(allowedDonateUrl(data.funding));
           }
         } catch (e) {
           // Silent catch
@@ -977,7 +977,7 @@ export default function App() {
               await notifee.cancelNotification(UPDATE_NOTIFICATION_ID);
             }
             if (field === 'update_notifications' && value === 'true') {
-              await presentUpdate();
+              await checkForUpdates({force: true});
             }
           })
           .catch(async e => {
@@ -1650,7 +1650,10 @@ export default function App() {
             {donateUrl && (
               <TouchableOpacity
                 style={styles.spacing}
-                onPress={() => Linking.openURL(donateUrl)}
+                onPress={() => {
+                  const url = allowedDonateUrl(donateUrl);
+                  if (url) Linking.openURL(url).catch(console.warn);
+                }}
               >
                 <Text style={styles.footerText}>DONATE</Text>
               </TouchableOpacity>
@@ -1890,7 +1893,10 @@ export default function App() {
             {donateUrl && (
               <TouchableOpacity
                 style={styles.spacing}
-                onPress={() => Linking.openURL(donateUrl)}
+                onPress={() => {
+                  const url = allowedDonateUrl(donateUrl);
+                  if (url) Linking.openURL(url).catch(console.warn);
+                }}
               >
                 <Text style={styles.footerText}>DONATE</Text>
               </TouchableOpacity>
