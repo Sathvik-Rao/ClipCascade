@@ -54,6 +54,23 @@ and retries, as it already did for other refused frames.
 | Desktop: Pillow could hand a received EPS to Ghostscript; images decoded before the size check; WebSocket handshake and login followed redirects (cookie and password could leave the configured origin); P2P skipped envelope checks with the cipher off; no file-count cap, file sizes read before checking; quadratic renaming of colliding names; Windows-unsafe names accepted; oversized STOMP frames parsed; a forged P2P message cancelled the current transfer; unbounded peer lists, IDs, keys and trust file; control characters printed by the CLI; update check ran with notifications off | Each fixed with a unit test; old and new desktop clients still interoperate through both servers |
 | macOS one-file app extracted to `$TMPDIR`, which macOS purges after a few days; a long-running client then lost its CA bundle and stopped reconnecting (seen 2026-11-17) | One-folder app bundle |
 
+**Upstream code audit (2026-12-04).** Every upstream change merged here
+(`fd2cbbc..2f027d8`, 16 commits, 191 files) was read for malicious or
+data-stealing code: server, CI and release scripts, desktop, mobile, dependency
+changes, and the added binaries (Glyphicons and Roboto Mono fonts, three PNG
+icons). None found. Clipboard data, credentials, keys and cookies go only to the
+configured server and its peers. The risky upstream pieces are not in this
+tree: the Shizuku shell helper and log reader, the CCB1 binary path, and the
+release workflow that put a commit message into a shell step. Still worth
+doing: pin the third-party actions in this fork's workflows to commit hashes;
+`CC_UPDATE_CHECK_ENABLED` defaults to true, so a default server still fetches
+`version.json` from GitHub; upstream's Windows MSI installs into `C:\ClipCascade`,
+where any local account can replace the executable unless the folder's
+permissions are tightened.
+
+The desktop Donate menu now opens only `https` links on the same allowlist as
+mobile.
+
 **Left open from that review:** replay windows are not persisted across restarts;
 inbound sharing has no per-type toggles; received files get no quarantine or
 Mark-of-the-Web; `169.254.0.0/16` is not treated as private; mobile has dead
