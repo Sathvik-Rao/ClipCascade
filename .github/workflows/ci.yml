@@ -143,6 +143,11 @@ jobs:
         run: npm ci
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        # The action's default list still includes the legacy "tools" package,
+        # which the SDK repository no longer serves, so sdkmanager exits 1.
+        # Gradle fetches the platform and build-tools it needs on its own.
+        with:
+          packages: platform-tools
       # gradle.properties is gitignored (it holds the upload-key passwords for
       # release builds), so a fresh checkout has none and app/build.gradle fails
       # at configuration time on `hermesEnabled`. Debug builds need no secrets.
