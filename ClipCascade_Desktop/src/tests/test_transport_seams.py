@@ -71,9 +71,26 @@ class _TaskbarPanel:
     pass
 
 
+def _from_project(module):
+    """True for a module or package loaded from this source tree."""
+    places = [getattr(module, "__file__", None)]
+    places.extend(getattr(module, "__path__", None) or [])
+    for place in places:
+        if place and Path(place).resolve().is_relative_to(SRC_ROOT):
+            return True
+    return False
+
+
 @contextlib.contextmanager
 def _isolated_imports():
-    """Import with stand-ins, then forget every module imported meanwhile."""
+    """Import with stand-ins, then forget the stand-ins and the project modules
+    that were imported with them.
+
+    Third-party modules imported meanwhile stay loaded. Forgetting them splits
+    a package in two: requests keeps the first http.cookiejar through its
+    package attribute while a later import loads a second copy, and the cookie
+    jars of the two copies no longer pass each other's isinstance checks.
+    """
     before = set(sys.modules)
     stubs = {
         "gui.tray": _stub("gui.tray", TaskbarPanel=_TaskbarPanel),
@@ -101,7 +118,8 @@ def _isolated_imports():
         yield
     finally:
         for name in set(sys.modules) - before:
-            sys.modules.pop(name, None)
+            if name in stubs or _from_project(sys.modules[name]):
+                sys.modules.pop(name, None)
         sys.modules.update(saved)
 
 
@@ -340,6 +358,7 @@ def _bare_p2p(config):
     manager._stream_received_bytes = {}
     manager._envelope_lock = Lock()
     manager.data_channels = {}
+    manager._held_signaling = {}
     return manager
 
 
@@ -413,17 +432,19 @@ class P2PSeamTests(unittest.TestCase):
                 "type": "text",
                 "metadata": {
                     "id": fragment_id, "isFragmented": True, "index": index,
-                    "totalFragments": 5, "combinedRawPayloadSizeInBytes": 50,
+                    "totalFragments": 7, "combinedRawPayloadSizeInBytes": 50,
                     "wireSizeInBytes": 10 ** 9,
                 },
             })
 
-        self.receiver._receive(fragment(0), "peer-A")
-        self.receiver._receive(fragment(1), "peer-A")
+        # The cap is limit x FRAME_EXPANSION (800 bytes here), whatever the
+        # sender declares: four 200-byte fragments fit, the fifth does not.
+        for index in range(4):
+            self.receiver._receive(fragment(index), "peer-A")
         self.assertIn(fragment_id, self.receiver.receiving_fragments)
-        self.receiver._receive(fragment(2), "peer-A")
+        self.receiver._receive(fragment(4), "peer-A")
         self.assertNotIn(fragment_id, self.receiver.receiving_fragments)
-        self.receiver._receive(fragment(3), "peer-A")
+        self.receiver._receive(fragment(5), "peer-A")
         self.assertEqual(self.receiver.receiving_fragments, {})
         self.assertEqual(self._delivered(), [])
 
@@ -506,17 +527,14 @@ class InboundContentTests(unittest.TestCase):
 
     def test_received_file_names_cannot_leave_the_folder(self):
         used = set()
-        for name in ("../../evil.txt", "/etc/passwd", "..\\..\\evil.txt", "a\x00b"):
-            try:
-                safe = clipboard_module.ClipboardManager.sanitize_received_filename(name, used)
-            except ValueError:
-                continue
+        for name in ("../../evil.txt", "/etc/passwd", "..\\..\\evil.txt", "a\x00b",
+                     "..", ".", "", "../"):
+            # Unsafe names are rewritten, not refused: see test_received_filenames.
+            safe = clipboard_module.ClipboardManager.sanitize_received_filename(name, used)
             self.assertEqual(os.path.basename(safe), safe)
             self.assertNotIn("\\", safe)
+            self.assertNotIn("/", safe)
             self.assertNotIn(safe, ("", ".", ".."))
-        for name in ("..", ".", "", "../"):
-            with self.assertRaises(ValueError):
-                clipboard_module.ClipboardManager.sanitize_received_filename(name, set())
 
 
 class SaveDownloadFileTests(unittest.TestCase):
@@ -662,9 +680,11 @@ class P2PSignalingTests(unittest.TestCase):
 
     @staticmethod
     def _announce(identity):
+        peer_id = str(uuid.uuid4())
         return p2p_module.sign_signaling(identity, {
             "type": "DEVICE_ANNOUNCE",
-            "peerId": str(uuid.uuid4()),
+            "fromPeerId": peer_id,
+            "peerId": peer_id,
             "publicKey": identity.public_pem,
         })
 
@@ -990,8 +1010,8 @@ class InboundFilesTests(unittest.TestCase):
 
         used, suffixes = CountingSet(), {}
         names = [
-            clipboard_module.ClipboardManager.sanitize_received_filename(f"d{i}/a.txt", used, suffixes)
-            for i in range(2000)
+            clipboard_module.ClipboardManager.sanitize_received_filename("a.txt", used, suffixes)
+            for _ in range(2000)
         ]
         self.assertEqual(names[:3], ["a.txt", "a_1.txt", "a_2.txt"])
         self.assertEqual(len(set(names)), 2000)
@@ -1000,9 +1020,9 @@ class InboundFilesTests(unittest.TestCase):
         used, suffixes = set(), {}
         names = [
             clipboard_module.ClipboardManager.sanitize_received_filename(name, used, suffixes)
-            for name in ("a.txt", "a_1.txt", "x/a.txt", "y/a.txt")
+            for name in ("a.txt", "a_1.txt", "a.txt", "A.TXT")
         ]
-        self.assertEqual(names, ["a.txt", "a_1.txt", "a_2.txt", "a_3.txt"])
+        self.assertEqual(names, ["a.txt", "a_1.txt", "a_2.txt", "A_3.TXT"])
 
     UNSAFE_NAMES = (
         "CON", "con.txt", "Lpt1.tar.gz", "COM9", "aux .txt", "NUL", "com¹.log",
@@ -1010,10 +1030,11 @@ class InboundFilesTests(unittest.TestCase):
     )
     SAFE_NAMES = ("console.txt", "COM10.txt", "aux_file.txt", "nul-device.md", ".hidden", "a.b.c")
 
-    def test_names_unsafe_on_windows_are_refused_everywhere(self):
+    def test_names_unsafe_on_windows_are_rewritten_everywhere(self):
         for name in self.UNSAFE_NAMES:
-            with self.assertRaises(ValueError, msg=name):
-                clipboard_module.ClipboardManager.sanitize_received_filename(name, set())
+            safe = clipboard_module.ClipboardManager.sanitize_received_filename(name, set())
+            self.assertNotEqual(safe, name)
+            file_utils.check_portable_filename(safe)
         for name in self.SAFE_NAMES:
             self.assertEqual(
                 clipboard_module.ClipboardManager.sanitize_received_filename(name, set()), name

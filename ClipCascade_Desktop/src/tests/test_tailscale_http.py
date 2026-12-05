@@ -36,16 +36,17 @@ class TailscaleHttpPolicyTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Config.validate_server_url("\thttp://evil.example.com")
 
-    def test_rejects_ipv4_mapped_public_http(self):
+    def test_rejects_ipv4_mapped_http(self):
         """
-        Python reports ::ffff:8.8.8.8 as is_private, because ::ffff:0:0/96 is
-        in its IPv6 private list. The embedded IPv4 address is what counts.
+        IPv4-mapped IPv6 addresses are refused over HTTP whatever they embed.
+        Python reports ::ffff:8.8.8.8 as is_private, and stacks differ on how
+        they route the mapped form, so none of it is interpreted.
         """
         with self.assertRaises(ValueError):
             Config.validate_server_url("http://[::ffff:8.8.8.8]")
         self.assertFalse(Config._is_private_or_mesh_host("::ffff:8.8.8.8"))
-        self.assertTrue(Config._is_private_or_mesh_host("::ffff:100.64.0.1"))
-        self.assertTrue(Config._is_private_or_mesh_host("::ffff:192.168.1.1"))
+        self.assertFalse(Config._is_private_or_mesh_host("::ffff:100.64.0.1"))
+        self.assertFalse(Config._is_private_or_mesh_host("::ffff:192.168.1.1"))
 
     def test_rejects_the_public_ts_net_apex(self):
         """

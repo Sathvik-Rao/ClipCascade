@@ -1,4 +1,5 @@
 """Which links from remote project metadata the desktop app may open."""
+import logging
 import re
 
 # Hosts a donation link from the remote metadata may point at. Kept in step
@@ -30,3 +31,27 @@ def allowed_donate_url(value):
     if match is None or match.group(1).lower() not in DONATE_HOSTS:
         return None
     return value
+
+
+DONATE_UNAVAILABLE = "The donation link could not be loaded. Check your connection and try again."
+
+
+def open_donate_link(fetch_url, open_url, report_error):
+    """
+    Look up the donation link and open it; called when the user picks Donate.
+
+    The project metadata is requested only here, on demand. Nothing is fetched
+    for it at startup or in the background, so a client that is merely running
+    makes no request to the metadata host. fetch_url returns the link from the
+    metadata (or None); it is opened only if it passes the allow-list.
+    """
+    try:
+        url = allowed_donate_url(fetch_url())
+    except Exception as error:
+        logging.error("Could not load the donation link (%s)", type(error).__name__)
+        url = None
+    if url is None:
+        report_error(DONATE_UNAVAILABLE)
+        return False
+    open_url(url)
+    return True

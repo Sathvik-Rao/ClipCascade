@@ -53,7 +53,10 @@ class ProtocolV2Tests(unittest.TestCase):
         )
         self.assertEqual(env["v"], PROTOCOL_VERSION)
         self.assertEqual(env["senderDeviceId"], "device-1")
-        self.assertEqual(env["counter"], 1)
+        # The first counter of a process is floored at the clock (see
+        # test_protocol_fixes), so only its relation to the store is fixed.
+        self.assertEqual(env["counter"], store["send_counter"])
+        self.assertGreaterEqual(env["counter"], 1)
         payload, ptype = unwrap_inbound(env, cipher_enabled=False, replay_cache=ReplayCache())
         self.assertEqual(payload, "hello")
         self.assertEqual(ptype, "text")
@@ -308,6 +311,43 @@ class ProtocolV2Tests(unittest.TestCase):
                         unwrap_inbound(
                             envelope, cipher_enabled=False, replay_cache=ReplayCache()
                         )
+
+    def test_shared_cross_runtime_corpus_cipher_on(self):
+        """
+        Drive the corpus's cipher-on cases through the Python implementation.
+
+        The cipher-off cases above cannot see anything that happens after
+        decryption or in the unauthenticated blob fields, which is where the
+        two runtimes have diverged since (string checks on the decrypted
+        payload, field types before base64 decoding). The mobile suite runs
+        the same cases. The clock is pinned to the corpus's now_ms because
+        the bound timestamp inside each ciphertext cannot be rewritten.
+        """
+        import base64
+        from unittest.mock import patch
+
+        corpus = json.loads(
+            (Path(__file__).parent / "protocol_corpus.json").read_text()
+        )["cipher"]
+        config = MagicMock()
+        config.data = {"hashed_password": base64.b64decode(corpus["key_b64"])}
+        cipher = CipherManager(config)
+        with patch("time.time", return_value=corpus["now_ms"] / 1000):
+            for case in corpus["cases"]:
+                with self.subTest(case=case["name"]):
+                    call = lambda: unwrap_inbound(  # noqa: E731
+                        dict(case["envelope"]),
+                        cipher_manager=cipher,
+                        cipher_enabled=True,
+                        replay_cache=ReplayCache(),
+                    )
+                    if case["expect"] == "accept":
+                        self.assertEqual(
+                            call(), (case["expect_payload"], case["expect_type"])
+                        )
+                    else:
+                        with self.assertRaises(ValueError):
+                            call()
 
     def test_emitted_nonce_is_12_bytes_for_ios_compatibility(self):
         """

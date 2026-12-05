@@ -10,6 +10,7 @@ import os
 from utils.window_manager import center_window
 from utils.notification_manager import NotificationManager
 from core.config import Config
+from core.server_url import trim_edges
 from core.clipboard_limit import (
     LIMIT_UNITS, NO_LOCAL_LIMIT, format_clipboard_limit, parse_clipboard_limit,
 )
@@ -101,6 +102,9 @@ class LoginForm(GuiWindow):
     ):
         super().__init__()
         self.config = config
+        # The form edits the saved settings. A size limit that only applied to
+        # the last connection attempt must not be shown or saved as the user's.
+        self.config.clear_runtime_override("max_clipboard_size_local_limit_bytes")
         self.on_login_callback = on_login_callback
         self.on_quit_callback = on_quit_callback
         self.cancelled = False
@@ -904,7 +908,7 @@ class LoginForm(GuiWindow):
         self.config.data["username"] = self.username_entry.get()
         self.config.data["password"] = self.password_entry.get()
         self.config.data["server_url"] = LoginForm.remove_trailing_slash(
-            self.server_url_entry.get().strip()
+            trim_edges(self.server_url_entry.get())
         )
         self.config.data["cipher_enabled"] = self.cipher_var.get()
         self.config.data["notification"] = self.notification_var.get()

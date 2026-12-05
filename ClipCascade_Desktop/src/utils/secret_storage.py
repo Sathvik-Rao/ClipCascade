@@ -31,12 +31,12 @@ def is_service_unavailable(error):
     return False
 
 
-def get_password(ref):
+def _with_retry(operation):
     """Allow normal OS prompts; retry only recognized service availability errors."""
     delays = (1, 2)
     for attempt in range(len(delays) + 1):
         try:
-            return backend().get_password(SERVICE, ref)
+            return operation()
         except Exception as error:
             if attempt == len(delays) or not is_service_unavailable(error):
                 raise
@@ -44,15 +44,68 @@ def get_password(ref):
             time.sleep(delays[attempt])
 
 
-def backend():
+def get_password(ref, store=None):
+    """Read one entry, waiting briefly for a credential service that is still starting."""
+    return _with_retry(
+        lambda: (store if store is not None else backend()).get_password(SERVICE, ref)
+    )
+
+
+def available_backend():
+    """backend(), waiting briefly for a credential service that is still starting."""
+    return _with_retry(backend)
+
+
+def _platform_backends():
+    """
+    The credential stores this app may use.
+
+    The list is fixed per platform. python-keyring's own selection is not
+    consulted, so neither PYTHON_KEYRING_BACKEND, a keyringrc file nor an
+    installed third-party backend (keyrings.alt keeps passwords in a plain
+    file) can redirect login secrets somewhere unencrypted.
+    """
     if sys.platform == "darwin":
         from keyring.backends.macOS import Keyring
-    elif sys.platform == "win32":
-        from keyring.backends.Windows import WinVaultKeyring as Keyring
-    else:
-        from keyring.backends.SecretService import Keyring
 
-    store = Keyring()
-    if store.priority <= 0:
-        raise RuntimeError("Platform credential store is unavailable")
-    return store
+        return [Keyring]
+    if sys.platform == "win32":
+        from keyring.backends.Windows import WinVaultKeyring
+
+        return [WinVaultKeyring]
+    from keyring.backends.SecretService import Keyring
+
+    stores = [Keyring]
+    try:
+        # KDE sessions, where KWallet may be the only store or the preferred one.
+        from keyring.backends import kwallet
+
+        stores.append(kwallet.DBusKeyring)
+    except Exception:
+        pass
+    return stores
+
+
+def backend():
+    """
+    The usable store with the highest priority among the platform's stores.
+
+    Between the two Linux stores this is the one python-keyring would pick
+    too, so logins saved by earlier versions stay where they are found.
+    """
+    best = None
+    first_error = None
+    for store_class in _platform_backends():
+        try:
+            store = store_class()
+            if store.priority > 0 and (best is None or store.priority > best.priority):
+                best = store
+        except Exception as error:
+            # The first store's error says whether the service is merely not
+            # ready yet, which is what the startup retry looks for.
+            first_error = first_error or error
+    if best is not None:
+        return best
+    if first_error is not None:
+        raise first_error
+    raise RuntimeError("Platform credential store is unavailable")

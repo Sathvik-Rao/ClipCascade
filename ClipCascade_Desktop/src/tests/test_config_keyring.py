@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 # Allow imports from the desktop package root.
 SRC_ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from core.config import Config  # noqa: E402
+from utils import secret_storage  # noqa: E402
 
 
 class MemoryKeyring:
@@ -70,11 +72,13 @@ class KeyringFailureTests(unittest.TestCase):
     def test_secrets_survive_when_the_keyring_is_missing(self):
         self._legacy_data_file()
         config = Config(file_name=self.path)
-        # Passing keyring_backend=None falls back to importing the real keyring,
-        # so absence has to be simulated at the lookup itself.
-        config._keyring = lambda: None
-        config.load()
-        config.save()
+        # Without an injected backend Config opens the platform store, so its
+        # absence is simulated where the store is opened.
+        with patch.object(
+            secret_storage, "backend", side_effect=RuntimeError("no credential store")
+        ):
+            self.assertFalse(config.load())
+            config.save()
 
         with open(self.path) as f:
             on_disk = json.load(f)

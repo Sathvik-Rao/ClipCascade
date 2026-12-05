@@ -55,7 +55,14 @@ def _canonical_bytes(obj: dict) -> bytes:
 
 
 def load_or_create_identity(keyring_backend, service: str, account: str) -> DeviceIdentity:
-    """Load Ed25519 identity from keyring or create a new one."""
+    """
+    Load the Ed25519 identity from the keyring, or create and save a new one.
+
+    Raises when the keyring cannot be read or the new identity cannot be
+    saved: an identity that is not kept is replaced on the next start, and
+    every peer would then be asked to trust a new device. With no
+    keyring_backend at all the identity is a throwaway one (tests use this).
+    """
     raw = None
     if keyring_backend is not None:
         try:
@@ -95,7 +102,9 @@ def load_or_create_identity(keyring_backend, service: str, account: str) -> Devi
         try:
             keyring_backend.set_password(service, account, blob)
         except Exception as e:
-            logging.warning(f"Could not persist device identity: {e}")
+            raise RuntimeError(
+                f"Could not save the device identity to the OS keyring ({e})."
+            ) from e
     return identity
 
 
@@ -154,7 +163,14 @@ class PeerTrustStore:
                 }
                 self._evict_over_limit()
             except Exception as e:
-                logging.warning(f"Failed to load trust store: {e}")
+                # Every device becomes a stranger again and is re-trusted on
+                # first use, so this must not pass unnoticed.
+                logging.warning(
+                    "Trusted P2P device list %s could not be read (%s). "
+                    "Device trust was reset: every device will be trusted "
+                    "again on first use.",
+                    self.path, e,
+                )
                 self._peers = {}
 
     def _evict_over_limit(self) -> None:
@@ -165,13 +181,33 @@ class PeerTrustStore:
             del self._peers[device_id]
 
     def save(self):
+        """
+        Replace the trust file atomically.
+
+        Writing in place meant a crash mid-write left invalid JSON, which the
+        next load treats as "no trusted devices". The new content goes to a
+        temporary file in the same directory, created owner-only from the
+        start (never briefly with umask permissions), and is moved over the
+        old file only once it is fully on disk.
+        """
+        directory = os.path.dirname(os.path.abspath(self.path))
+        temporary = os.path.join(
+            directory, f".{os.path.basename(self.path)}.{uuid.uuid4().hex}.tmp"
+        )
         try:
-            with open(self.path, "w", encoding="utf-8") as f:
-                json.dump({"peers": self._peers}, f, indent=2)
+            fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             try:
-                os.chmod(self.path, 0o600)
-            except Exception:
-                pass
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
+                    json.dump({"peers": self._peers}, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(temporary, self.path)
+            except BaseException:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
         except Exception as e:
             logging.warning(f"Failed to save trust store: {e}")
 

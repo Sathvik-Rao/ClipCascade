@@ -9,6 +9,7 @@ from pystray import Icon, MenuItem, Menu
 from PIL import Image, ImageDraw
 
 from utils.main_thread import on_main_thread
+from utils.link_policy import open_donate_link
 from utils.notification_manager import NotificationManager
 from core.config import Config
 from gui.info import CustomDialog
@@ -48,7 +49,7 @@ class TaskbarPanel:
         on_logoff_callback: callable = None,
         new_version_available: list = None,
         github_url: str = GITHUB_URL,
-        donation_url: str = None,
+        donation_url: callable = None,
         ws_interface=None,  # type= interfaces.ws_interface.WSInterface
         config: Config = None,
         on_shutdown_callback: callable = None,
@@ -58,7 +59,9 @@ class TaskbarPanel:
         self.on_logoff_callback = on_logoff_callback
         self.new_version_available = new_version_available
         self.github_url = github_url
+        # A callable returning the link; it is called only when Donate is chosen.
         self.donation_url = donation_url
+        self._donate_lookup = threading.Lock()
         self.ws_interface = ws_interface
         self.config = config
         self.on_shutdown_callback = on_shutdown_callback
@@ -342,6 +345,8 @@ class TaskbarPanel:
             return "Stopped", "🔴"
         if self.ws_interface is not None and self.ws_interface.is_connected:
             return "Connected", "🟢"
+        if getattr(self.ws_interface, "signed_out", False):
+            return "Signed out", "🔴"
         if self.ws_interface is not None and self.ws_interface.disconnected:
             return "Disconnected", "🔴"
         return "Reconnecting…", "🔴"
@@ -449,7 +454,13 @@ class TaskbarPanel:
         self.update_menu()
 
     def _open_homepage(self, icon, item):
-        self.open_webbrowser(self.config.data["server_url"])
+        try:
+            # Opened in the browser, so it gets the same check as a request.
+            url = Config.normalize_server_url(self.config.data["server_url"])
+        except ValueError as error:
+            self._show_tray_message(f"The saved server URL is not valid: {error}")
+            return
+        self.open_webbrowser(url)
 
     def _open_github(self, icon, item):
         self.open_webbrowser(self.github_url)
@@ -458,8 +469,15 @@ class TaskbarPanel:
         self.open_webbrowser(HELP_URL)
 
     def _open_donate(self, icon, item):
-        if self.donation_url is not None:
-            self.open_webbrowser(self.donation_url)
+        if self.donation_url is None or self._donate_lookup.locked():
+            return
+
+        def look_up_and_open():
+            # The link is fetched now, on request, and off the UI thread.
+            with self._donate_lookup:
+                open_donate_link(self.donation_url, self.open_webbrowser, self._show_tray_message)
+
+        threading.Thread(target=look_up_and_open, name="DonateLink", daemon=True).start()
 
     def open_location(self, path):
         if PLATFORM == WINDOWS:

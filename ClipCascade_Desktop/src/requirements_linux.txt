@@ -5,7 +5,8 @@ Pillow==13.0.0; python_version >= "3.11"
 plyer==2.1.0
 pycryptodome==3.20.0
 pystray==0.19.5
-Requests==2.32.3
+Requests==2.34.2; python_version >= "3.10"
+Requests==2.32.5; python_version < "3.10"
 websocket_client==1.8.0
 xxhash>=3.5.0,<5
 pyfiglet==1.0.2
@@ -13,6 +14,10 @@ prompt_toolkit>=3.0.43,<4
 beautifulsoup4==4.12.3
 aiortc==1.10.0; python_version < "3.14"
 aiortc==1.14.0; python_version >= "3.14"
+# pyOpenSSL 26.5 propagates verify-callback errors that these aiortc releases
+# expect to be swallowed: the DTLS handshake then never finishes and P2P data
+# channels never open. Keep it below 26.5 until aiortc is raised to 1.17 or later.
+pyOpenSSL<26.5
 av>=16.0.0,<17; python_version >= "3.14"
 keyring>=25.6,<26; python_version >= "3.9"
 keyring==24.3.1; python_version < "3.9"

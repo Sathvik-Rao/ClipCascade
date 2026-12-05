@@ -3,13 +3,12 @@ import io
 import json
 import logging
 import os
-import posixpath
 from contextlib import contextmanager
 import xxhash
 
 
 from PIL import EpsImagePlugin, Image
-from clipboard.file_utils import check_portable_filename, encode_files, local_file_paths
+from clipboard.file_utils import encode_files, local_file_paths, unique_received_filename
 from clipboard.update_worker import ClipboardUpdateWorker, ClipboardSuperseded
 from core.constants import *
 from core.config import Config
@@ -563,30 +562,8 @@ class ClipboardManager:
 
     @staticmethod
     def sanitize_received_filename(file_name: str, used_names: set, suffixes: dict | None = None) -> str:
-        """
-        Reduce a received name to a safe, unique bare file name.
-
-        suffixes remembers the next free number per name across one batch, so
-        many colliding names cost linear rather than quadratic time.
-        """
-        # posixpath, not os.path: on Windows a "c:" prefix would be taken as a
-        # drive and silently dropped instead of refused below.
-        safe_name = posixpath.basename(str(file_name).replace("\\", "/")).strip()
-        check_portable_filename(safe_name)
-
-        candidate = safe_name
-        if candidate in used_names:
-            if suffixes is None:
-                suffixes = {}
-            root, ext = os.path.splitext(safe_name)
-            counter = suffixes.get(safe_name, 1)
-            candidate = f"{root}_{counter}{ext}"
-            while candidate in used_names:
-                counter += 1
-                candidate = f"{root}_{counter}{ext}"
-            suffixes[safe_name] = counter + 1
-        used_names.add(candidate)
-        return candidate
+        """Reduce a received name to a safe bare file name, unique within its batch."""
+        return unique_received_filename(file_name, used_names, suffixes)
 
     @staticmethod
     def convert_base64_to_files(base64_json: dict) -> dict:

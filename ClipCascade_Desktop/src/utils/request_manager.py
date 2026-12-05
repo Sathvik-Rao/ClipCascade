@@ -14,9 +14,21 @@ class RequestManager:
 
     def __init__(self, config: Config):
         self.config = config
+        # True when the last login() reached the server and the server refused
+        # the user name or password, as opposed to a failure to reach it.
+        self.login_rejected = False
 
     def _verify(self):
         return requests_verify_arg(self.config)
+
+    def _server_url(self) -> str:
+        """
+        The configured server URL, checked and normalised.
+
+        Every request to the server is built from this value, never from the
+        stored text, so nothing is sent to a host the URL policy did not see.
+        """
+        return Config.normalize_server_url(self.config.data["server_url"])
 
     @staticmethod
     def format_cookie(cookie: dict) -> str:
@@ -32,9 +44,9 @@ class RequestManager:
         return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
 
     def login(self) -> tuple[bool, str, dict]:
+        self.login_rejected = False
         try:
-            server_url = self.config.data["server_url"]
-            Config.validate_server_url(server_url)
+            server_url = self._server_url()
             login_url = server_url + LOGIN_URL
             session = requests.Session()
 
@@ -101,6 +113,11 @@ class RequestManager:
                 cookie = session.cookies.get_dict()
                 logging.info(f"Login successful: {response.status_code}")
                 return True, "Login successful", cookie
+            # A redirect back to the login page, a "bad credentials" page or
+            # an authentication status is the server refusing this login.
+            self.login_rejected = (
+                response.is_redirect or response.status_code in (200, 401, 403)
+            )
             msg = f"Login failed: {response.status_code}"
             logging.error(msg)
             return False, msg, None
@@ -112,7 +129,7 @@ class RequestManager:
     def maxsize(self) -> int:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + MAXSIZE_URL,
+                url=self._server_url() + MAXSIZE_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -132,7 +149,7 @@ class RequestManager:
     def get_server_mode(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + SERVER_MODE_URL,
+                url=self._server_url() + SERVER_MODE_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -150,7 +167,7 @@ class RequestManager:
     def get_stun_url(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + STUN_URL,
+                url=self._server_url() + STUN_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -181,7 +198,7 @@ class RequestManager:
     def logout(self):
         try:
             response = RequestManager.post(
-                url=self.config.data["server_url"] + LOGOUT_URL,
+                url=self._server_url() + LOGOUT_URL,
                 data={"_csrf": self.config.data["csrf_token"]},
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
@@ -196,7 +213,7 @@ class RequestManager:
     def get_csrf_token(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + CSRF_URL,
+                url=self._server_url() + CSRF_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
