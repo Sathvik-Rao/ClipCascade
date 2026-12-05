@@ -25,8 +25,43 @@ internal object AttachmentPolicy {
         require(isReadableAttachment(uri)) { "Unsupported attachment URI" }
     }
 
-    /** Received names become file names in the download folder; mirrors FileTransfer.js. */
+    private const val FORBIDDEN_NAME_CHARACTERS = "/\\:*?\"<>|"
+
+    // Bidirectional controls can disguise a name's real extension.
+    private fun isBidiControl(c: Char): Boolean =
+        c == '\u061C' || c == '\u200E' || c == '\u200F' ||
+            c in '\u202A'..'\u202E' || c in '\u2066'..'\u2069'
+
+    /**
+     * Whether a name may be created in the download folder as it stands.
+     *
+     * JavaScript makes received names safe before saving (ReceivedFiles.js);
+     * this is the last check before a file is created and accepts exactly what
+     * that step produces. The length limit is in UTF-8 bytes, which is what
+     * file systems count: 255 UTF-16 units of a multi-byte script is too long
+     * to create.
+     */
     fun isSafeFileName(name: String): Boolean =
-        name.isNotEmpty() && name.length <= 255 && name != "." && name != ".." &&
-            name.none { it == '/' || it == '\\' || it.isISOControl() }
+        name.isNotEmpty() && name != "." && name != ".." &&
+            name.toByteArray(Charsets.UTF_8).size <= 255 &&
+            !name.startsWith(' ') && !name.endsWith(' ') && !name.endsWith('.') &&
+            name.none {
+                it in FORBIDDEN_NAME_CHARACTERS || it < '\u0020' || it in '\u007F'..'\u009F' || isBidiControl(it)
+            } &&
+            !hasLoneSurrogate(name)
+
+    private fun hasLoneSurrogate(name: String): Boolean {
+        var index = 0
+        while (index < name.length) {
+            val current = name[index]
+            if (current.isHighSurrogate() && index + 1 < name.length && name[index + 1].isLowSurrogate()) {
+                index += 2
+            } else if (current.isSurrogate()) {
+                return true
+            } else {
+                index++
+            }
+        }
+        return false
+    }
 }

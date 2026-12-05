@@ -36,7 +36,6 @@ import {
 } from '@react-native-documents/picker';
 
 import { sha3_512 } from 'js-sha3';
-import { DOMParser } from 'react-native-html-parser';
 
 import {
   setDataInAsyncStorage,
@@ -45,11 +44,12 @@ import {
   clearSecrets,
 } from './AsyncStorageManagement';
 import StartForegroundService from './StartForegroundService';
-import {allowedDonateUrl, validateServerUrl} from './networkPolicy';
+import {trimEdges, validateServerUrl} from './networkPolicy';
+import {GITHUB_URL, HELP_URL, openDonateLink} from './ProjectLinks';
 import {stopServiceRun} from './ServiceLifecycle';
 import {serviceStatus} from './ServiceStatus';
 import {LIMIT_UNITS, NO_LOCAL_LIMIT, formatClipboardLimit, parseClipboardLimit} from './ClipboardLimit';
-import {authenticateSession} from './LoginSession';
+import {authenticateSession, parseLoginCsrfToken} from './LoginSession';
 import {APP_VERSION} from './AppVersion';
 import {
   getDownloadDirectory,
@@ -69,6 +69,11 @@ import {
   saveDevicePreference,
   waitForPreferenceWrites,
 } from './DevicePreferences';
+
+// An Error's message without the "Error: " that String(error) adds, so a
+// message shown after our own "Error: " prefix does not say it twice.
+const errorText = error =>
+  error instanceof Error ? error.message : String(error);
 
 const isCancel = error =>
   isErrorWithCode(error) && error.code === errorCodes.OPERATION_CANCELED;
@@ -315,7 +320,6 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   const [newVersionAvailable, setNewVersionAvailable] = useState([false, '']);
-  const [donateUrl, setDonateUrl] = useState(null);
 
   // Constants
   const MAX_LOGIN_AUTO_RETRY = 3; // Retry login attempts
@@ -323,11 +327,21 @@ export default function App() {
   const LOGOUT_URL = '/logout';
   const CSRF_URL = '/csrf-token';
   const VALIDATE_URL = '/validate-session';
-  const GITHUB_URL = 'https://github.com/Sathvik-Rao/ClipCascade';
   const APP_NAME = 'ClipCascade';
-  const HELP_URL = `${GITHUB_URL}/blob/main/README.md`;
-  const METADATA_URL =
-    'https://raw.githubusercontent.com/Sathvik-Rao/ClipCascade/main/metadata.json';
+
+  // The donation link is looked up only when the user asks for it.
+  const donateInProgressRef = useRef(false);
+  const openDonate = async () => {
+    if (donateInProgressRef.current) return;
+    donateInProgressRef.current = true;
+    try {
+      await openDonateLink({openUrl: url => Linking.openURL(url)});
+    } catch (error) {
+      Alert.alert('Donate', 'Could not open the donation link. Check your connection and try again.');
+    } finally {
+      donateInProgressRef.current = false;
+    }
+  };
 
   useEffect(() => {
     setUpdateFocused(true);
@@ -578,19 +592,6 @@ export default function App() {
             }
           }
         }
-
-        try {
-          const response = await fetchTimeout(METADATA_URL);
-          if (!response.ok) {
-            throw new Error('Network response was not ok');
-          }
-          const data = await response.json();
-          if (data) {
-            setDonateUrl(allowedDonateUrl(data.funding));
-          }
-        } catch (e) {
-          // Silent catch
-        }
       } catch (e) {
         setInItError([true, e.message]);
       } finally {
@@ -692,16 +693,7 @@ export default function App() {
         serverUrl: data_s.server_url,
         username: data_s.username,
         password: password_s,
-        parseCsrfToken: html => {
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          const inputs = doc.getElementsByTagName('input');
-          for (let i = 0; i < inputs.length; i++) {
-            if (inputs[i].getAttribute('name') === '_csrf') {
-              return inputs[i].getAttribute('value');
-            }
-          }
-          return '';
-        },
+        parseCsrfToken: parseLoginCsrfToken,
       });
       if (authentication.ok) {
         // get CSRF token
@@ -733,7 +725,7 @@ export default function App() {
       if (error.name === 'AbortError') {
         return [false, 'Error: Request timed out', data_s];
       }
-      return [false, 'Error: ' + error, data_s];
+      return [false, 'Error: ' + errorText(error), data_s];
     }
   };
 
@@ -785,7 +777,7 @@ export default function App() {
         if (error.name === 'AbortError') {
           setWsPageMessage('❌ Error: Request timed out');
         } else {
-          setWsPageMessage('❌ Error: ' + error);
+          setWsPageMessage('❌ Error: ' + errorText(error));
         }
       }
 
@@ -834,11 +826,20 @@ export default function App() {
       'fileDownloadStatus',
       'fileDownloadInProgress',
       'downloadFiles',
+      'session_expired',
     ];
 
     while (isMountedRef.current) {
       const json = NativeBridgeModule.getFlagsSync(POLL_KEYS);
       const latest = JSON.parse(json);
+      if (latest.session_expired) {
+        // The sync service found the session gone and could not log in again.
+        // Show the login form once; the notice is cleared so it is not repeated.
+        await setDataInAsyncStorage('session_expired', '');
+        setEnableWSPage(false);
+        setEnableLoginPage(true);
+        setLoginStatusMessage('❌ ' + latest.session_expired);
+      }
       setAvailableFileCount(Number(latest.availableFileCount) || 0);
       setFileDownloadStatus(latest.fileDownloadStatus || '');
       setIsDownloadingFiles(latest.fileDownloadInProgress === 'true' || latest.downloadFiles === 'true');
@@ -894,7 +895,7 @@ export default function App() {
       }
     } catch (error) {
       setWsIsRunning((await getDataFromAsyncStorage('wsIsRunning')) || 'false');
-      setWsPageMessage('❌ Error: ' + error);
+      setWsPageMessage('❌ Error: ' + errorText(error));
     } finally {
       try {
         await setDataInAsyncStorage('enableWSButton', 'true');
@@ -990,7 +991,7 @@ export default function App() {
           });
       }
     } catch (e) {
-      setLoginStatusMessage('❌ Error: ' + e);
+      setLoginStatusMessage('❌ Error: ' + errorText(e));
     }
   };
 
@@ -1142,7 +1143,7 @@ export default function App() {
         setWsPageP2PMessage('');
       }
     } catch (e) {
-      setLoginStatusMessage('❌ Error: ' + e);
+      setLoginStatusMessage('❌ Error: ' + errorText(e));
     } finally {
       loginInProgressRef.current = false;
       setIsLoggingIn(false);
@@ -1375,7 +1376,7 @@ export default function App() {
               style={styles.input}
               value={data.server_url}
               onChangeText={text =>
-                handleInputChange('server_url', text.trim())
+                handleInputChange('server_url', trimEdges(text))
               }
               autoCapitalize="none"
             />
@@ -1647,17 +1648,9 @@ export default function App() {
             >
               <Text style={styles.footerText}>HELP</Text>
             </TouchableOpacity>
-            {donateUrl && (
-              <TouchableOpacity
-                style={styles.spacing}
-                onPress={() => {
-                  const url = allowedDonateUrl(donateUrl);
-                  if (url) Linking.openURL(url).catch(console.warn);
-                }}
-              >
-                <Text style={styles.footerText}>DONATE</Text>
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity style={styles.spacing} onPress={openDonate}>
+              <Text style={styles.footerText}>DONATE</Text>
+            </TouchableOpacity>
           </View>
           <Text style={styles.versionText}>
             v{APP_VERSION}
@@ -1890,17 +1883,9 @@ export default function App() {
             >
               <Text style={styles.footerText}>HELP</Text>
             </TouchableOpacity>
-            {donateUrl && (
-              <TouchableOpacity
-                style={styles.spacing}
-                onPress={() => {
-                  const url = allowedDonateUrl(donateUrl);
-                  if (url) Linking.openURL(url).catch(console.warn);
-                }}
-              >
-                <Text style={styles.footerText}>DONATE</Text>
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity style={styles.spacing} onPress={openDonate}>
+              <Text style={styles.footerText}>DONATE</Text>
+            </TouchableOpacity>
             <TouchableOpacity
               style={styles.spacing}
               onPress={() => Linking.openURL(data.server_url)}

@@ -1,31 +1,6 @@
 import {fromBase64} from './BinaryProtocol';
 import {base64ContentSize} from './TransferLimits';
 
-// Inbound names come from a peer and become file names in the download folder.
-// Keep in step with AttachmentPolicy.isSafeFileName on Android.
-export function isSafeFileName(name) {
-  if (typeof name !== 'string' || !name || name.length > 255 || name === '.' || name === '..') {
-    return false;
-  }
-  for (let i = 0; i < name.length; i++) {
-    const code = name.charCodeAt(i);
-    if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x2f || code === 0x5c) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function assertSafeInboundFileNames(content) {
-  const files = typeof content === 'string' ? JSON.parse(content) : content;
-  if (!files || typeof files !== 'object' || Array.isArray(files)) {
-    throw new Error('Inbound files rejected: invalid file list');
-  }
-  if (!Object.keys(files).every(isSafeFileName)) {
-    throw new Error('Inbound files rejected: unsafe file name');
-  }
-}
-
 // One URI stays one URI, even if it contains a comma.
 export function fileUris(content) {
   const uris = Array.isArray(content) ? content : [content];

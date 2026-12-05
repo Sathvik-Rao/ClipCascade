@@ -12,6 +12,12 @@ export const PROTOCOL_VERSION = 2;
 export const REPLAY_CACHE_MAX = 2048;
 export const MAX_TRACKED_SENDERS = 64;
 export const MAX_CLOCK_SKEW_MS = 10 * 60 * 1000;
+export const CLOCK_SKEW_MESSAGE = 'Message timestamp outside allowed skew';
+// Shown to the user (once per run) when a message fails the skew check.
+export const CLOCK_SKEW_NOTICE =
+  'A clipboard update from another device was rejected because the ' +
+  "devices' clocks differ by more than 10 minutes. Check the date and time " +
+  'settings.';
 export const SELF_ORIGINATED_MESSAGE = 'Ignoring self-originated message';
 export const LEGACY_CIPHERTEXT_REJECTED =
   'Rejected legacy un-versioned payload (no replay or metadata binding). ' +
@@ -38,13 +44,32 @@ export class ReplayCache {
     this.senders = new Map();
   }
 
+  static valid(senderDeviceId, counter) {
+    return (
+      Boolean(senderDeviceId) &&
+      typeof counter === 'number' &&
+      Number.isSafeInteger(counter) &&
+      counter >= 1
+    );
+  }
+
+  /** What accept() would answer, without recording anything. */
+  wouldAccept(senderDeviceId, counter) {
+    if (!ReplayCache.valid(senderDeviceId, counter)) {
+      return false;
+    }
+    const entry = this.senders.get(senderDeviceId);
+    if (!entry) {
+      return true;
+    }
+    return (
+      !entry.seen.has(counter) &&
+      (entry.last == null || counter > entry.last - this.max)
+    );
+  }
+
   accept(senderDeviceId, counter) {
-    if (
-      !senderDeviceId ||
-      typeof counter !== 'number' ||
-      !Number.isSafeInteger(counter) ||
-      counter < 1
-    ) {
+    if (!ReplayCache.valid(senderDeviceId, counter)) {
       return false;
     }
 
@@ -71,8 +96,18 @@ export class ReplayCache {
     }
 
     seen.set(counter, true);
+    // Evict the lowest counter, not the oldest insertion. With out-of-order
+    // delivery the oldest insertion can still be inside the window, and
+    // dropping it would let that counter be replayed. The lowest counter is
+    // the first one the window check below rejects anyway.
     while (seen.size > this.max) {
-      seen.delete(seen.keys().next().value);
+      let lowest = Infinity;
+      for (const key of seen.keys()) {
+        if (key < lowest) {
+          lowest = key;
+        }
+      }
+      seen.delete(lowest);
     }
     if (last == null || counter > last) {
       entry.last = counter;
@@ -92,6 +127,122 @@ export function nextCounter(store) {
   const counter = (Number(store.send_counter) || 0) + 1;
   store.send_counter = counter;
   return counter;
+}
+
+// Send-counter floor, shared by everything that sends in this JS runtime.
+let clockFloorApplied = false;
+let highestIssuedCounter = 0;
+
+/**
+ * Raise a freshly loaded send counter so it cannot repeat one peers have
+ * already seen.
+ *
+ * The stored counter can be lost or rolled back (cleared app data, a restored
+ * backup, a write that never reached storage). Peers remember the highest
+ * counter per device, so restarting from a lower value makes them drop
+ * everything as a replay. The clock floor is applied once per JS runtime:
+ * unix_ms * 1000 stays below 2^53 until about the year 2255 and is above any
+ * counter a device could have reached by counting messages. Later calls in the
+ * same runtime only keep the counter at or above the highest one issued, so
+ * counters stay dense. Deriving every counter from the clock would space them
+ * out and make reordered messages fall outside a receiver's replay window.
+ */
+export function floorSendCounter(store, nowMs = Date.now()) {
+  const stored = Number(store.send_counter);
+  let base = Number.isSafeInteger(stored) && stored > 0 ? stored : 0;
+  base = Math.max(base, highestIssuedCounter);
+  if (!clockFloorApplied) {
+    clockFloorApplied = true;
+    if (Number.isSafeInteger(nowMs) && nowMs > 0) {
+      base = Math.max(base, nowMs * 1000);
+    }
+  }
+  store.send_counter = base;
+  highestIssuedCounter = base;
+  return base;
+}
+
+/** Record a counter that has been issued, for floorSendCounter. */
+export function noteIssuedCounter(counter) {
+  if (Number.isSafeInteger(counter) && counter > highestIssuedCounter) {
+    highestIssuedCounter = counter;
+  }
+}
+
+// Unpadded-or-padded standard base64 only: no URL-safe alphabet, whitespace
+// or stray characters. Checked with a plain loop so the cost is linear and
+// independent of the regex engine, whatever the length.
+function isStrictBase64(value) {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  const length = value.length;
+  if (length === 0 || length % 4 !== 0) {
+    return false;
+  }
+  let end = length;
+  if (value.charCodeAt(end - 1) === 0x3d) {
+    end--;
+    if (value.charCodeAt(end - 1) === 0x3d) {
+      end--;
+    }
+  }
+  for (let i = 0; i < end; i++) {
+    const c = value.charCodeAt(i);
+    const ok =
+      (c >= 0x41 && c <= 0x5a) || // A-Z
+      (c >= 0x61 && c <= 0x7a) || // a-z
+      (c >= 0x30 && c <= 0x39) || // 0-9
+      c === 0x2b || // +
+      c === 0x2f; // /
+    if (!ok) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const base64ByteLength = value =>
+  (value.length / 4) * 3 -
+  (value.endsWith('==') ? 2 : value.endsWith('=') ? 1 : 0);
+
+/**
+ * Validate the fields of an encrypted blob and return what the native cipher
+ * needs. None of these fields is authenticated yet, so they are checked for
+ * type, alphabet and length before anything decodes them: a non-string would
+ * make the buffer library allocate whatever "length" the sender claims, and
+ * the iOS cipher module crashes on invalid base64.
+ *
+ * The nonce is 12 bytes today; 16 is still accepted from older desktop builds.
+ * A GCM tag is 16 bytes. Node's GCM (and so the jest mock) verifies a truncated
+ * tag against a prefix of the real one; the Android and iOS implementations do
+ * not. Requiring the full tag makes all three agree.
+ */
+function readCipherBlob(blob) {
+  if (blob === null || typeof blob !== 'object' || Array.isArray(blob)) {
+    throw new Error('Encrypted payload must be a JSON object');
+  }
+  const {nonce, ciphertext, tag} = blob;
+  if (
+    !isStrictBase64(nonce) ||
+    !isStrictBase64(ciphertext) ||
+    !isStrictBase64(tag)
+  ) {
+    throw new Error('Invalid encrypted payload fields');
+  }
+  // Lengths are bounded before decoding: 24 characters cover 18 bytes.
+  if (nonce.length > 24 || tag.length !== 24) {
+    throw new Error('Invalid nonce or authentication tag');
+  }
+  const nonceBytes = base64ByteLength(nonce);
+  if (nonceBytes < 12 || nonceBytes > 16 || base64ByteLength(tag) !== 16) {
+    throw new Error('Invalid nonce or authentication tag');
+  }
+  return {
+    ciphertext,
+    nonceHex: Buffer.from(nonce, 'base64').toString('hex'),
+    tagHex: Buffer.from(tag, 'base64').toString('hex'),
+  };
 }
 
 function generateUuid() {
@@ -293,6 +444,11 @@ export const isValidPeerId = id => typeof id === 'string' && PEER_ID_RE.test(id)
 export const isSelfOriginatedRejection = error =>
   error?.message === SELF_ORIGINATED_MESSAGE;
 
+// Callers wrap the rejection in their own message, so match on the reason.
+export const isClockSkewRejection = error =>
+  typeof error?.message === 'string' &&
+  error.message.includes(CLOCK_SKEW_MESSAGE);
+
 const hasOwn = (object, key) =>
   Object.prototype.hasOwnProperty.call(object, key);
 
@@ -362,6 +518,11 @@ export function classifyDataChannelMessage(data) {
 }
 
 /**
+ * `receivedAt` (unix ms) is when the message arrived. The timestamp is checked
+ * against it rather than against the time the check happens to run, so a
+ * fragmented transfer that takes longer than the skew window is still judged
+ * by when it started arriving. Callers that omit it get the current time.
+ *
  * @returns {Promise<{payload:string,type:string}>}
  */
 export async function unwrapInbound(args) {
@@ -379,6 +540,12 @@ export async function unwrapInbound(args) {
   const allowLegacyV1 =
     Object.prototype.hasOwnProperty.call(args ?? {}, 'allowLegacyV1') &&
     args.allowLegacyV1 === true;
+  // Own property only, for the same reason.
+  const receivedAt =
+    Object.prototype.hasOwnProperty.call(args ?? {}, 'receivedAt') &&
+    Number.isSafeInteger(args.receivedAt)
+      ? args.receivedAt
+      : Date.now();
 
   if (!body || body.payload === undefined) {
     throw new Error('Invalid clipboard message');
@@ -404,7 +571,10 @@ export async function unwrapInbound(args) {
       );
     }
     if (cipherEnabled) {
-      payload = await decryptLegacy(payload, hashedPassword);
+      payload = await decryptLegacy(
+        readCipherBlob(typeof payload === 'string' ? JSON.parse(payload) : payload),
+        hashedPassword,
+      );
     }
     return {payload, type};
   }
@@ -428,8 +598,14 @@ export async function unwrapInbound(args) {
   ) {
     throw new Error('Invalid v2 envelope metadata');
   }
-  if (Math.abs(Date.now() - ts) > MAX_CLOCK_SKEW_MS) {
-    throw new Error('Message timestamp outside allowed skew');
+  // A timestamp outside the window is always refused. With encryption on,
+  // the refusal is reported as clock skew, which tells the user, only for a
+  // message that authenticates and is not a replay: otherwise the relay could
+  // raise that notice with any old or forged frame. Without encryption
+  // nothing can be authenticated, so it is reported at once.
+  const skewed = Math.abs(receivedAt - ts) > MAX_CLOCK_SKEW_MS;
+  if (skewed && !cipherEnabled) {
+    throw new Error(CLOCK_SKEW_MESSAGE);
   }
   if (localDeviceId && sender === localDeviceId) {
     throw new Error(SELF_ORIGINATED_MESSAGE);
@@ -442,16 +618,22 @@ export async function unwrapInbound(args) {
       throw new Error('Encrypted payload must be a string');
     }
     const parsed = JSON.parse(payload);
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Encrypted payload must be a JSON object');
+    }
+    // Validate the unauthenticated blob fields before either branch below
+    // decodes them or hands them to native code.
+    const blob = readCipherBlob(parsed);
     // "bound" travels outside the AEAD, so it is attacker-mutable. Treat
     // anything other than a bound envelope as legacy and refuse it by
     // default: honouring bound=false would let a tamperer skip the metadata
     // check and rewrite sender/counter/ts at will.
     if (parsed.bound === true || parsed.bound === 'true') {
       const plain = await AesGcmCrypto.decrypt(
-        parsed.ciphertext,
+        blob.ciphertext,
         hashedPassword,
-        Buffer.from(parsed.nonce, 'base64').toString('hex'),
-        Buffer.from(parsed.tag, 'base64').toString('hex'),
+        blob.nonceHex,
+        blob.tagHex,
         false,
       );
       const inner = JSON.parse(plain);
@@ -464,14 +646,26 @@ export async function unwrapInbound(args) {
         throw new Error('Bound metadata mismatch (possible tampering)');
       }
       payload = inner.p;
+      // Desktop requires a string; anything else would reach the clipboard
+      // handlers as a different type on each runtime.
+      if (typeof payload !== 'string') {
+        throw new Error('Bound payload missing');
+      }
     } else if (allowLegacyV1) {
-      payload = await decryptLegacy(payload, hashedPassword);
+      payload = await decryptLegacy(blob, hashedPassword);
     } else {
       throw new Error(
         'Rejected un-bound v2 ciphertext (metadata is not authenticated). ' +
           'Upgrade all devices to 3.2.0+, or enable allowLegacyV1.',
       );
     }
+  }
+
+  if (skewed) {
+    if (replayCache && !replayCache.wouldAccept(sender, counter)) {
+      throw new Error('Replay or stale counter rejected');
+    }
+    throw new Error(CLOCK_SKEW_MESSAGE);
   }
 
   // Admitted last: only a message that already authenticated under our key
@@ -484,14 +678,12 @@ export async function unwrapInbound(args) {
   return {payload, type};
 }
 
-async function decryptLegacy(payload, hashedPassword) {
-  const encryptedData =
-    typeof payload === 'string' ? JSON.parse(payload) : payload;
+function decryptLegacy(blob, hashedPassword) {
   return AesGcmCrypto.decrypt(
-    encryptedData.ciphertext,
+    blob.ciphertext,
     hashedPassword,
-    Buffer.from(encryptedData.nonce, 'base64').toString('hex'),
-    Buffer.from(encryptedData.tag, 'base64').toString('hex'),
+    blob.nonceHex,
+    blob.tagHex,
     false,
   );
 }

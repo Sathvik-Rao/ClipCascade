@@ -29,8 +29,6 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.core.content.FileProvider
 import androidx.documentfile.provider.DocumentFile
-import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -38,12 +36,28 @@ import java.io.IOException
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 import android.util.Base64OutputStream
+import android.app.ActivityManager
+import android.graphics.ImageDecoder
+import androidx.annotation.RequiresApi
+import java.nio.ByteBuffer
+import kotlin.math.sqrt
 
 
 class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBaseJavaModule(reactContext) {
 
     companion object {
-        private const val MAX_CLIPBOARD_IMAGE_PIXELS = 40_000_000L
+        // Memory for one decoded image: 16 megapixels at the usual four bytes
+        // per pixel. Larger images are scaled down; a higher cap can exhaust
+        // the heap of a low-memory phone on an image well under the transfer
+        // size limit. An image with more than 8 bits per channel (a 16-bit PNG,
+        // a 10-bit HEIF) decodes at eight bytes per pixel and keeps 8 megapixels.
+        private const val MAX_CLIPBOARD_IMAGE_BYTES = 64_000_000L
+
+        // Exact scaling to the cap first decodes at up to this size, 24
+        // megapixels at four bytes per pixel. With the result that is about
+        // 160 MB at once, what one image at the earlier 40 MP cap took.
+        // Low-RAM devices never take this path.
+        private const val MAX_FIRST_PASS_BYTES = 96_000_000L
 
         // Shared across module reloads: startup cleanup must also protect files
         // owned by another live module in this process, including finished streams.
@@ -128,7 +142,13 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         try {
             promise.resolve(ProtectedStorage.read(asyncBridge, name))
         } catch (error: Exception) {
-            promise.reject("PROTECTED_STORAGE_READ", "Could not read protected ClipCascade data", error)
+            // The caller deletes the stored row only for the first code.
+            val code = if (ProtectedStorage.isUnrecoverable(error)) {
+                "PROTECTED_STORAGE_UNRECOVERABLE"
+            } else {
+                "PROTECTED_STORAGE_READ"
+            }
+            promise.reject(code, "Could not read protected ClipCascade data", error)
         }
     }
 
@@ -245,6 +265,25 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     fun discardPendingShare(promise: Promise) {
         PendingShares.clear()
         promise.resolve(null)
+    }
+
+    // "capture" once a buffered tile request may be sent, "expired" when it
+    // waited too long, "" otherwise. A fresh request stays buffered while
+    // the caller is not ready.
+    @ReactMethod(isBlockingSynchronousMethod = true)
+    fun takePendingCaptureSync(ready: Boolean): String = PendingCapture.take(ready)
+
+    /**
+     * Asks for one clipboard capture the way the Quick Settings tile does,
+     * for the notification's "Share clipboard now" action: buffered until the
+     * sync service can send it, then read once the app has focus.
+     */
+    @ReactMethod
+    fun requestClipboardCapture() {
+        PendingCapture.request()
+        reactApplicationContext
+            .getJSModule(com.facebook.react.modules.core.DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+            .emit("CAPTURE_CLIPBOARD_NOW", null)
     }
 
     @ReactMethod
@@ -558,29 +597,95 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         }
     }
 
-    fun convertAnySupportedImageToPng(imageBytes: ByteArray): ByteArray? {
-        // A small compressed image can declare huge dimensions. Read the header
-        // first and downsample anything above the pixel cap before allocating.
+    /**
+     * Decode any supported image, scaled down to the pixel cap.
+     * Returns null when the bytes are not an image. The caller recycles the bitmap.
+     */
+    private fun decodeClipboardImage(imageBytes: ByteArray): Bitmap? {
+        // A small compressed image can declare huge dimensions, so the header
+        // is read first and the cap applies before any pixels are allocated.
+        // An image with more than 8 bits per channel decodes as RGBA_F16, eight
+        // bytes per pixel, so it keeps half as many pixels in the same memory.
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+        val bytesPerPixel = if (bounds.outConfig == Bitmap.Config.RGBA_F16) 8L else 4L
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val activityManager =
+                reactApplicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+            val lowRam = activityManager?.isLowRamDevice ?: true
+            return decodeToPixelCap(imageBytes, bytesPerPixel, allowLargerFirstPass = !lowRam)
+        }
+        // Android 8: power-of-two downsampling only.
         if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val maxPixels = MAX_CLIPBOARD_IMAGE_BYTES / bytesPerPixel
         var sampleSize = 1
-        while ((bounds.outWidth.toLong() / sampleSize) * (bounds.outHeight.toLong() / sampleSize) >
-            MAX_CLIPBOARD_IMAGE_PIXELS) {
+        while ((bounds.outWidth.toLong() / sampleSize) * (bounds.outHeight.toLong() / sampleSize) > maxPixels) {
             sampleSize *= 2
         }
         val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
         // The data might be corrupted or in an unsupported format
-        val bitmap = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options) ?: return null
+        return BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, options)
+    }
 
+    /**
+     * Android 9 and later: an image above the cap is scaled to the cap itself,
+     * not to the next power of two below it, which kept as little as a quarter
+     * of the allowed pixels (a 24 MP photo arrived as 6 MP).
+     *
+     * Exact scaling decodes at a larger size first and needs both bitmaps at
+     * once, so it is used only while that first pass stays within
+     * MAX_FIRST_PASS_BYTES. Otherwise, or when memory runs out, the image is
+     * sampled by a whole step, which allocates only the result.
+     */
+    @RequiresApi(Build.VERSION_CODES.P)
+    private fun decodeToPixelCap(
+        imageBytes: ByteArray,
+        bytesPerPixel: Long,
+        allowLargerFirstPass: Boolean,
+    ): Bitmap? {
+        val maxPixels = MAX_CLIPBOARD_IMAGE_BYTES / bytesPerPixel
+        val maxFirstPassPixels = MAX_FIRST_PASS_BYTES / bytesPerPixel
+        var scaledExactly = false
         return try {
-            val outputStream = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.PNG, 100, outputStream)
-            outputStream.toByteArray()
-        } finally {
-            bitmap.recycle()
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(ByteBuffer.wrap(imageBytes))) { decoder, info, _ ->
+                // The bitmap is read back to encode a PNG, so keep it in ordinary memory.
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val width = info.size.width.toLong()
+                val height = info.size.height.toLong()
+                val pixels = width * height
+                if (pixels > maxPixels) {
+                    val scale = sqrt(maxPixels.toDouble() / pixels)
+                    val targetWidth = maxOf(1L, (width * scale).toLong())
+                    val targetHeight = maxOf(1L, (height * scale).toLong())
+                    // The decoder first samples by the largest whole step that keeps
+                    // the image at least the target size, then scales the rest.
+                    val step = maxOf(1L, minOf(width / targetWidth, height / targetHeight))
+                    if (allowLargerFirstPass &&
+                        targetWidth * targetHeight <= maxPixels &&
+                        ceilDiv(width, step) * ceilDiv(height, step) <= maxFirstPassPixels
+                    ) {
+                        scaledExactly = true
+                        decoder.setTargetSize(targetWidth.toInt(), targetHeight.toInt())
+                    } else {
+                        // No step below the square root of the ratio can fit.
+                        var sample = maxOf(2L, sqrt(pixels.toDouble() / maxPixels).toLong())
+                        while (ceilDiv(width, sample) * ceilDiv(height, sample) > maxPixels) {
+                            sample++
+                        }
+                        decoder.setTargetSampleSize(sample.toInt())
+                    }
+                }
+            }
+        } catch (e: IOException) {
+            // Not an image, or not one this device decodes. An exact scale may
+            // only have lacked memory for its first pass, so sample instead.
+            if (scaledExactly) decodeToPixelCap(imageBytes, bytesPerPixel, allowLargerFirstPass = false) else null
+        } catch (e: OutOfMemoryError) {
+            if (scaledExactly) decodeToPixelCap(imageBytes, bytesPerPixel, allowLargerFirstPass = false) else throw e
         }
     }
+
+    private fun ceilDiv(value: Long, divisor: Long): Long = (value + divisor - 1) / divisor
 
     private fun writeAndroidClipboard(clipData: ClipData, contentType: String, promise: Promise) {
         val writeId = java.util.UUID.randomUUID().toString()
@@ -638,28 +743,36 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     @ReactMethod
     fun copyBase64ImageToClipboardUsingCache(base64String: String, promise: Promise) {
         val generation = clipboardReadGeneration.get()
+        var cacheFile: File? = null
         try {
             // Clear existing cached images to prevent accumulation
             clearImageCacheInternal()
 
-            // Validate and convert to png
-            val imageBytes = convertAnySupportedImageToPng(Base64.decode(base64String, Base64.DEFAULT))
-            if (imageBytes == null) {
+            // Validate the image before anything is written
+            val bitmap = decodeClipboardImage(Base64.decode(base64String, Base64.DEFAULT))
+            if (bitmap == null) {
                 promise.reject("INVALID_IMAGE", "The provided bytes do not represent a valid image.")
                 return
             }
             if (generation != clipboardReadGeneration.get()) {
+                bitmap.recycle()
                 promise.reject("CLIPBOARD_SUPERSEDED", "Clipboard superseded")
                 return
             }
 
             // Create a unique file in the cache directory
             val fileName = "clipboard_image_${System.currentTimeMillis()}.png"
-            val cacheFile = File(reactApplicationContext.cacheDir, fileName)
+            cacheFile = File(reactApplicationContext.cacheDir, fileName)
 
-            // Use a FileOutputStream to write the byte array
-            FileOutputStream(cacheFile).use { output ->
-                output.write(imageBytes)
+            // Encode straight into the file, so the PNG is never held in memory.
+            try {
+                FileOutputStream(cacheFile).use { output ->
+                    if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, output)) {
+                        throw IOException("The image could not be encoded")
+                    }
+                }
+            } finally {
+                bitmap.recycle()
             }
 
             // Convert file path to a content URI via FileProvider
@@ -677,7 +790,16 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
             writeAndroidClipboard(clipData, "image", promise)
 
         } catch (e: Exception) {
+            cacheFile?.delete()
             promise.reject("IMAGE_PREPARATION_ERROR", "Could not prepare the image for the clipboard: ${e.message}", e)
+        } catch (e: OutOfMemoryError) {
+            // Decoding or encoding ran out of heap. Report it instead of
+            // letting the error take the app down.
+            cacheFile?.delete()
+            promise.reject(
+                "IMAGE_TOO_LARGE",
+                "This image is too large for this device's memory, so it was not copied to the clipboard.",
+            )
         }
     }
 
@@ -756,71 +878,72 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
         }
     }
 
+    // The tree URI of a picked folder, or a document inside one, as DocumentFile resolves it.
+    private fun directoryDocumentId(treeUri: Uri): String =
+        if (DocumentsContract.isDocumentUri(reactApplicationContext, treeUri)) {
+            DocumentsContract.getDocumentId(treeUri)
+        } else {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        }
+
+    /**
+     * Names of everything in a download folder, from one provider query.
+     *
+     * JavaScript calls this once per batch to choose names that do not collide.
+     * Looking each candidate up with DocumentFile.findFile lists the whole
+     * folder every time, which made saving many files quadratic.
+     */
     @ReactMethod
-    fun saveBase64Files(contentUri: String, content: String, promise: Promise) {
+    fun listDirectoryFileNames(contentUri: String, promise: Promise) {
         try {
-            val trimmedUri = contentUri.trim()
-            val uri = Uri.parse(trimmedUri)
-
-            // Deserialize JSON into a Map
-            val fileMap = Json.decodeFromString<Map<String, String>>(content)
-
-            // Turn the Uri into a DocumentFile directory (from SAF)
-            val docFile = DocumentFile.fromTreeUri(reactApplicationContext, uri)
-                ?: throw IllegalArgumentException("Invalid directory URI: $uri")
-
-            for ((fileName, base64Data) in fileMap) {
-                require(AttachmentPolicy.isSafeFileName(fileName)) { "Unsafe file name" }
-                // Decode the Base64 string to raw bytes
-                val decodedBytes = Base64.decode(base64Data, Base64.DEFAULT)
-
-                // Get a unique filename so it doesn't collide with existing files.
-                val uniqueName = getUniqueName(docFile, fileName)
-
-                // Create a file in the chosen directory.
-                val newFile = docFile.createFile(
-                    "application/octet-stream", // or use a MIME type suitable for your file type
-                    uniqueName
-                ) ?: throw IOException("Failed to create file: $uniqueName")
-
-                // Write the decoded bytes to the newly created file
-                reactApplicationContext.contentResolver.openOutputStream(newFile.uri).use { outputStream ->
-                    if (outputStream == null) {
-                        throw IOException("Failed to open output stream for: $uniqueName")
-                    }
-                    outputStream.write(decodedBytes)
-                    outputStream.flush()
-                }
+            val treeUri = Uri.parse(contentUri.trim())
+            require(treeUri.scheme == "content" && DocumentsContract.isTreeUri(treeUri)) {
+                "Invalid download folder URI"
             }
-
-            promise.resolve("Files saved successfully.")
+            val children = DocumentsContract.buildChildDocumentsUriUsingTree(
+                treeUri, directoryDocumentId(treeUri)
+            )
+            val names = com.facebook.react.bridge.Arguments.createArray()
+            reactApplicationContext.contentResolver.query(
+                children, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null
+            )?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (!cursor.isNull(0)) names.pushString(cursor.getString(0))
+                }
+            } ?: throw IOException("The download folder could not be read")
+            promise.resolve(names)
         } catch (e: Exception) {
-            promise.reject("ERROR", "Failed to save files: ${e.message}")
+            promise.reject("ERROR", "Failed to list the download folder: ${e.message}")
         }
     }
 
-    /**
-    * Generates a unique file name by inserting (1), (2), etc. before the extension if
-    * a file with the same name already exists in the directory.
-    */
-    private fun getUniqueName(dir: DocumentFile, originalName: String): String {
-        // Separate the filename from its extension
-        val extensionIndex = originalName.lastIndexOf('.')
-        val nameWithoutExt = if (extensionIndex > 0) originalName.substring(0, extensionIndex) else originalName
-        val extension = if (extensionIndex > 0) originalName.substring(extensionIndex) else ""
-
-        // Start with the original name
-        var candidate = originalName
-        var counter = 1
-
-        // Check if a file with this candidate name already exists
-        while (dir.findFile(candidate) != null) {
-            // If yes, generate a new candidate by appending (x) before the extension
-            candidate = "$nameWithoutExt($counter)$extension"
-            counter++
+    /** Save one received file under a name JavaScript has already made safe and unique. */
+    @ReactMethod
+    fun saveReceivedFile(contentUri: String, fileName: String, base64Data: String, promise: Promise) {
+        try {
+            // Checked again here: this is where the name reaches the file system.
+            require(AttachmentPolicy.isSafeFileName(fileName)) { "Unsafe file name" }
+            val uri = Uri.parse(contentUri.trim())
+            val docFile = DocumentFile.fromTreeUri(reactApplicationContext, uri)
+                ?: throw IllegalArgumentException("Invalid directory URI: $uri")
+            val decodedBytes = Base64.decode(base64Data, Base64.DEFAULT)
+            // If the name was taken since the folder was listed, the provider
+            // picks another one; it never overwrites an existing document.
+            val newFile = docFile.createFile("application/octet-stream", fileName)
+                ?: throw IOException("Failed to create file: $fileName")
+            reactApplicationContext.contentResolver.openOutputStream(newFile.uri).use { outputStream ->
+                if (outputStream == null) {
+                    throw IOException("Failed to open output stream for: $fileName")
+                }
+                outputStream.write(decodedBytes)
+                outputStream.flush()
+            }
+            promise.resolve("File saved successfully.")
+        } catch (e: Exception) {
+            promise.reject("ERROR", "Failed to save files: ${e.message}")
+        } catch (e: OutOfMemoryError) {
+            promise.reject("ERROR", "Failed to save files: not enough memory for this file")
         }
-
-        return candidate
     }
 
 

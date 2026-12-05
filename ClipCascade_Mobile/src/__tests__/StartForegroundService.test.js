@@ -13,7 +13,7 @@ import notifee from '@notifee/react-native';
 import AesGcmCrypto from 'react-native-aes-gcm-crypto';
 import {RTCPeerConnection} from 'react-native-webrtc';
 import {setDataInAsyncStorage} from '../AsyncStorageManagement';
-import {buildTransportFrame, wrapOutbound} from '../protocolV2';
+import {buildTransportFrame, wrapOutbound, CLOCK_SKEW_NOTICE} from '../protocolV2';
 import {contentParts} from '../BinaryProtocol';
 
 // Spy on the step that decodes inbound attachments (hashing goes through it).
@@ -260,8 +260,24 @@ describe('P2S service', () => {
     expect(Object.keys(outer).sort()).toEqual(['metadata', 'payload', 'type']);
     const envelope = JSON.parse(outer.payload);
     expect(envelope.v).toBe(2);
-    expect(envelope.counter).toBe(1);
+    // No counter was stored, so the first one starts from the clock floor
+    // rather than 1, which a peer that saw this device before would reject.
+    expect(envelope.counter).toBeGreaterThan((Date.now() - 60000) * 1000);
+    expect(envelope.counter).toBeLessThanOrEqual(Date.now() * 1000 + 1);
+    expect(flags.send_counter).toBe(String(envelope.counter));
     expect(JSON.parse(envelope.payload).bound).toBe(true);
+
+    // The next message uses the next counter, not a new clock reading.
+    DeviceEventEmitter.emit('onClipboardChange', {
+      content: 'second outgoing text',
+      type: 'text',
+      clipboardRevision: '1001',
+      clipboardEcho: false,
+    });
+    await waitFor(() => client.published.length === 2);
+    const second = JSON.parse(JSON.parse(client.published[1].body).payload);
+    expect(second.counter).toBe(envelope.counter + 1);
+    client.published.length = 1;
   });
 
   test('an oversized inbound image is rejected before it is decoded', async () => {
@@ -292,15 +308,81 @@ describe('P2S service', () => {
     expect(contentParts).toHaveBeenCalled();
   });
 
-  test('inbound files with an unsafe name are refused', async () => {
-    const files = JSON.stringify({'../escape.txt': Buffer.from('hi').toString('base64')});
+  test('inbound files with awkward names are saved under safe ones', async () => {
+    const content = Buffer.from('hi').toString('base64');
+    const files = JSON.stringify({
+      '../escape.txt': content,
+      '10:12 notes.txt': content,
+      'CON': content,
+      'report.txt': content,
+      'REPORT.txt': content,
+    });
     const envelope = await peerEnvelope(files, 22, 'peer-device', 'files');
     await deliver({
       headers: {},
       body: JSON.stringify(buildTransportFrame(envelope, 'files')),
     });
-    await waitFor(() => /unsafe file name/.test(flags.wsStatusMessage || ''));
+    await waitFor(() => flags.filesAvailableToDownload === 'true');
+
+    const order = [];
+    bridge.listDirectoryFileNames.mockReset();
+    bridge.listDirectoryFileNames.mockImplementation(async () => {
+      order.push('list');
+      return ['report.txt'];
+    });
+    bridge.saveReceivedFile.mockReset();
+    bridge.saveReceivedFile.mockImplementation(async (_dir, name) => {
+      order.push(name);
+    });
+    flags.dirPath = 'content://folder';
+    await AsyncStorage.setItem('dirPath', JSON.stringify('content://folder'));
+    flags.downloadFiles = 'true';
+    await waitFor(() => /Downloaded 5 files/.test(flags.fileDownloadStatus || ''));
+    // The folder is listed once, before anything is written.
+    expect(order).toEqual([
+      'list',
+      '.._escape.txt',
+      '10_12 notes.txt',
+      '_CON',
+      'report(1).txt',
+      'REPORT(2).txt',
+    ]);
+    expect(bridge.saveReceivedFile.mock.calls.every(([dir]) => dir === 'content://folder')).toBe(true);
+    expect(bridge.saveReceivedFile.mock.calls[0][2]).toBe(content);
+  });
+
+  test('more files than one transfer may hold are refused on receipt', async () => {
+    const content = Buffer.from('x').toString('base64');
+    const files = JSON.stringify(
+      Object.fromEntries(Array.from({length: 1001}, (_, i) => [`f${i}`, content])),
+    );
+    const envelope = await peerEnvelope(files, 23, 'peer-device', 'files');
+    flags.filesAvailableToDownload = 'false';
+    await deliver({
+      headers: {},
+      body: JSON.stringify(buildTransportFrame(envelope, 'files')),
+    });
+    await waitFor(() => /1001 files exceed the 1000-file limit/.test(flags.wsStatusMessage || ''));
     expect(flags.filesAvailableToDownload).not.toBe('true');
+  });
+
+  test('nothing is written when the folder cannot be listed', async () => {
+    const content = Buffer.from('hi').toString('base64');
+    const envelope = await peerEnvelope(
+      JSON.stringify({'a.txt': content, 'b.txt': content}), 24, 'peer-device', 'files');
+    await deliver({
+      headers: {},
+      body: JSON.stringify(buildTransportFrame(envelope, 'files')),
+    });
+    await waitFor(() => flags.filesAvailableToDownload === 'true');
+    bridge.listDirectoryFileNames.mockReset();
+    bridge.listDirectoryFileNames.mockRejectedValue(new Error('folder is gone'));
+    bridge.saveReceivedFile.mockReset();
+    flags.downloadFiles = 'true';
+    await waitFor(() => /Download failed. Saved 0 of 2 files.*folder is gone/.test(flags.fileDownloadStatus || ''));
+    expect(bridge.saveReceivedFile).not.toHaveBeenCalled();
+    bridge.listDirectoryFileNames.mockReset();
+    bridge.listDirectoryFileNames.mockResolvedValue([]);
   });
 
   test('a clipboard echo of our own write is not sent', async () => {
@@ -312,6 +394,99 @@ describe('P2S service', () => {
     });
     await settle();
     expect(client.published).toHaveLength(1);
+  });
+
+  describe('Quick Settings tile capture', () => {
+    const {ClipboardListener} = NativeModules;
+    // Stands in for the native slot: one request, handed out only when the
+    // caller says a connection is ready.
+    let pending;
+    beforeEach(() => {
+      pending = '';
+      ClipboardListener.captureNow.mockClear();
+      bridge.takePendingCaptureSync.mockReset();
+      bridge.takePendingCaptureSync.mockImplementation(ready => {
+        if (pending === 'expired') {
+          pending = '';
+          return 'expired';
+        }
+        if (!pending || !ready) return '';
+        pending = '';
+        return 'capture';
+      });
+    });
+    afterEach(() => {
+      bridge.takePendingCaptureSync.mockReset();
+      bridge.takePendingCaptureSync.mockImplementation(() => '');
+      client.connected = true;
+    });
+
+    test('a request made while everything is up is served at once', async () => {
+      pending = 'capture';
+      DeviceEventEmitter.emit('CAPTURE_CLIPBOARD_NOW', null);
+      await waitFor(() => ClipboardListener.captureNow.mock.calls.length === 1, 500);
+      // The poll loop finds nothing left to serve.
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      expect(ClipboardListener.captureNow).toHaveBeenCalledTimes(1);
+    });
+
+    test('a request whose event was lost on a cold start is still served', async () => {
+      // No event: there was no React context to receive it.
+      pending = 'capture';
+      await waitFor(() => ClipboardListener.captureNow.mock.calls.length === 1, 2500);
+      expect(bridge.takePendingCaptureSync).toHaveBeenCalledWith(true);
+    });
+
+    test('a request waits for the connection instead of failing', async () => {
+      client.connected = false;
+      pending = 'capture';
+      DeviceEventEmitter.emit('CAPTURE_CLIPBOARD_NOW', null);
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      expect(bridge.takePendingCaptureSync).toHaveBeenCalledWith(false);
+      expect(ClipboardListener.captureNow).not.toHaveBeenCalled();
+      client.connected = true;
+      await waitFor(() => ClipboardListener.captureNow.mock.calls.length === 1, 2500);
+    });
+
+    test('a request nobody could serve in time is reported, not sent late', async () => {
+      pending = 'expired';
+      await waitFor(() => /Clipboard not shared: no connection was ready in time/.test(flags.wsStatusMessage || ''), 2500);
+      expect(ClipboardListener.captureNow).not.toHaveBeenCalled();
+    });
+  });
+
+  test('a clock-skew rejection is explained to the user once per run', async () => {
+    notifee.displayNotification.mockClear();
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const realNow = Date.now;
+    const late = async counter => {
+      const clock = jest
+        .spyOn(Date, 'now')
+        .mockImplementation(() => realNow() - 11 * 60 * 1000);
+      try {
+        return await peerEnvelope('from a wrong clock', counter, 'skewed-device');
+      } finally {
+        clock.mockRestore();
+      }
+    };
+    const skewNotices = () =>
+      notifee.displayNotification.mock.calls.filter(
+        ([notification]) => notification.id === 'ClipCascade_Clock_Skew_Notification_Id',
+      );
+    for (const counter of [1, 2]) {
+      flags.wsStatusMessage = '';
+      await deliver({
+        headers: {},
+        body: JSON.stringify(buildTransportFrame(await late(counter), 'text')),
+      });
+      await waitFor(() => flags.wsStatusMessage === '⚠️ ' + CLOCK_SKEW_NOTICE);
+    }
+    // Every rejection is logged; only the first one notifies.
+    expect(warn).toHaveBeenCalledTimes(2);
+    warn.mockRestore();
+    expect(skewNotices()).toHaveLength(1);
+    expect(skewNotices()[0][0].body).toBe(CLOCK_SKEW_NOTICE);
+    expect(bridge.copyTextToClipboard).not.toHaveBeenCalled();
   });
 });
 
@@ -502,10 +677,10 @@ describe('P2P service', () => {
     );
     await settle();
 
-    bridge.saveBase64Files = jest.fn(async () => 'saved');
+    bridge.saveReceivedFile.mockReset();
     flags.downloadFiles = 'true';
-    await waitFor(() => bridge.saveBase64Files.mock.calls.length === 1);
-    expect(Object.keys(JSON.parse(bridge.saveBase64Files.mock.calls[0][1]))).toEqual(['kept.txt']);
+    await waitFor(() => bridge.saveReceivedFile.mock.calls.length === 1);
+    expect(bridge.saveReceivedFile.mock.calls[0][1]).toBe('kept.txt');
   });
 
   test('a fragment count that cannot fit the local limit is refused', async () => {
@@ -535,6 +710,57 @@ describe('P2P service', () => {
     expect(RTCPeerConnection.mock.calls.length).toBe(created + 1);
     expect(flags.wsStatusMessage).toBe('✅ Connected');
     expect({}.signalingState).toBeUndefined();
+  });
+
+  test('a transfer longer than the skew window is judged by its first fragment', async () => {
+    const wire = JSON.stringify(await peerEnvelope('slow p2p transfer', 1, 'slow-device'));
+    const total = 14;
+    const size = Math.ceil(wire.length / total);
+    const realNow = Date.now;
+    let offset = 0;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => realNow() + offset);
+    try {
+      for (let index = 0; index < total; index++) {
+        await receive(
+          JSON.stringify({
+            payload: wire.slice(index * size, (index + 1) * size),
+            type: 'text',
+            metadata: {id: UUID.replace('6f', 'cf'), isFragmented: true, index, totalFragments: total},
+          }),
+        );
+        // Fifty seconds between fragments: within the idle limit for a
+        // partial transfer, but more than ten minutes from start to finish.
+        if (index < total - 1) offset += 50000;
+      }
+      expect(offset).toBeGreaterThan(10 * 60 * 1000);
+      await waitFor(() => bridge.copyTextToClipboard.mock.calls.length === 1);
+      expect(bridge.copyTextToClipboard).toHaveBeenCalledWith('slow p2p transfer');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test('a late message is rejected with the clock notice', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const realNow = Date.now;
+    const clock = jest.spyOn(Date, 'now').mockImplementation(() => realNow() - 11 * 60 * 1000);
+    let wire;
+    try {
+      wire = JSON.stringify(await peerEnvelope('from a wrong clock', 1, 'skewed-device'));
+    } finally {
+      clock.mockRestore();
+    }
+    await receive(
+      JSON.stringify({
+        payload: wire,
+        type: 'text',
+        metadata: {id: UUID.replace('6f', 'df'), isFragmented: false, index: 0, totalFragments: 1},
+      }),
+    );
+    await waitFor(() => (flags.p2pStatusMessage || '').includes(CLOCK_SKEW_NOTICE));
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+    expect(bridge.copyTextToClipboard).not.toHaveBeenCalled();
   });
 });
 

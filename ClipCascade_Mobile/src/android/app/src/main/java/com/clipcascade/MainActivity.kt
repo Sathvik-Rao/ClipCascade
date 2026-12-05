@@ -84,6 +84,11 @@ class MainActivity : ReactActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        WindowFocus.changed(hasFocus)
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -95,6 +100,12 @@ class MainActivity : ReactActivity() {
         // even after the activity's own intent has been consumed.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             clearShareIntent(intent)
+            // A tile tap asks for one capture. Reopening the task it started
+            // from Recents hands the same intent back, and acting on it again
+            // would read and send the clipboard without the user asking.
+            if (ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action) {
+                intent.action = Intent.ACTION_MAIN
+            }
         }
         ClipboardContent.fromIntent(intent, contentResolver)?.let { content ->
             // A delayed clipboard reread must not supersede this explicit
@@ -148,13 +159,19 @@ class MainActivity : ReactActivity() {
 
         // Quick Settings tile / explicit capture intent
         if (ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action) {
+            // Buffer first: on a cold start there is no React context to
+            // receive the event, and the sync service may not be connected.
+            // JavaScript collects the request when it can send.
+            PendingCapture.request()
             try {
                 reactInstanceManager.currentReactContext
                     ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
                     ?.emit("CAPTURE_CLIPBOARD_NOW", null)
             } catch (e: Exception) {
-                Log.d(TAG, "Clipboard capture skipped: JavaScript is not ready", e)
+                Log.d(TAG, "Clipboard capture buffered until JavaScript initializes", e)
             }
+            // Consumed, like a share: this intent must not ask a second time.
+            intent.action = Intent.ACTION_MAIN
         }
     }
 

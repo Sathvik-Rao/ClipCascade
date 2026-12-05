@@ -4,7 +4,7 @@ import {
   DeviceEventEmitter,
 } from 'react-native';
 
-import notifee, { AndroidImportance, EventType } from '@notifee/react-native';
+import notifee, { AndroidImportance } from '@notifee/react-native';
 import { Client } from '@stomp/stompjs';
 import * as encoding from 'text-encoding'; //do not remove this (polyfills for TextEncoder/TextDecoder stompjs)
 import { xxHash32 } from 'js-xxhash';
@@ -15,12 +15,14 @@ import {
   RTCSessionDescription,
 } from 'react-native-webrtc';
 import {discoverServer} from './ServerDiscovery';
+import {createSessionRecovery, loginWithSavedCredentials} from './SessionRecovery';
 import {checkForUpdates} from './UpdateChecker';
 import {downloadDirectoryLabel} from './DownloadDirectory';
+import {CAPTURE_ACTION_ID} from './NotificationEvents';
 import {webSocketErrorMessage, webSocketCloseMessage} from './WebSocketStatus';
 import {isClipboardSyncEnabled} from './DevicePreferences';
-import {readClipboardBytes, fileUris, encodeFiles, deliverPendingShare,
-  assertSafeInboundFileNames} from './FileTransfer';
+import {readClipboardBytes, fileUris, encodeFiles, deliverPendingShare} from './FileTransfer';
+import {assertInboundFileBatch, planReceivedFileNames} from './ReceivedFiles';
 import {acquireServiceRun, serviceRun} from './ServiceLifecycle';
 import {deactivateStompClient} from './StompShutdown';
 import {StompSocket} from './StompSocket';
@@ -37,6 +39,8 @@ import {fragmentClipboard, yieldClipboardEvents, ClipboardJobs, ClipboardSuperse
 import {
   getDataFromAsyncStorage,
   getMultipleDataFromAsyncStorage,
+  SECRET_KEYS,
+  setSecret,
 } from './AsyncStorageManagement';
 import {
   ReplayCache,
@@ -51,6 +55,10 @@ import {
   isSelfOriginatedRejection,
   isValidFragmentMetadata,
   isValidPeerId,
+  isClockSkewRejection,
+  floorSendCounter,
+  noteIssuedCounter,
+  CLOCK_SKEW_NOTICE,
   MAX_RECEIVING_FRAGMENTS,
 } from './protocolV2';
 
@@ -141,6 +149,8 @@ module.exports = async (inputData = null) => {
       if (protocolStoreLoaded) return;
       protocolStore.device_id = (await getDataFromAsyncStorage('device_id')) || '';
       protocolStore.send_counter = Number(await getDataFromAsyncStorage('send_counter')) || 0;
+      // A lost or restored counter must not restart below what peers have seen.
+      floorSendCounter(protocolStore);
       const storedId = protocolStore.device_id;
       ensureDeviceId(protocolStore);
       if (protocolStore.device_id !== storedId) {
@@ -157,18 +167,92 @@ module.exports = async (inputData = null) => {
         hashedPassword: await getDataFromAsyncStorage('hashed_password'),
         store: protocolStore,
       });
+      noteIssuedCounter(envelope.counter);
       await setDataInAsyncStorage('send_counter', String(protocolStore.send_counter));
       return envelope;
     };
-    const unwrapClipboard = async (envelope, cipherEnabled) => unwrapInbound({
+    // receivedAt is when the message (or its first P2P fragment) arrived, so
+    // queueing, reassembly and decryption time do not count as clock skew.
+    const unwrapClipboard = async (envelope, cipherEnabled, receivedAt) => unwrapInbound({
       body: envelope,
       cipherEnabled,
       hashedPassword: await getDataFromAsyncStorage('hashed_password'),
       replayCache,
       localDeviceId: protocolStore.device_id,
+      receivedAt: Number.isSafeInteger(receivedAt) ? receivedAt : Date.now(),
       // Explicit: never inherit this from anywhere.
       allowLegacyV1: false,
     });
+    // Every skew rejection is logged; the user is told once per service run,
+    // because a wrong clock otherwise looks like sync silently not working.
+    let clockSkewNotified = false;
+    const reportClockSkew = async () => {
+      console.warn('Clipboard update rejected: timestamp outside the 10-minute clock skew window');
+      if (clockSkewNotified) return;
+      clockSkewNotified = true;
+      try {
+        await notifee.displayNotification({
+          id: 'ClipCascade_Clock_Skew_Notification_Id',
+          title: 'Clipboard update rejected',
+          body: CLOCK_SKEW_NOTICE,
+          android: {
+            channelId: 'ClipCascade_Connection_Status',
+            smallIcon: 'ic_small_icon',
+            pressAction: {id: 'default', launchActivity: 'default'},
+          },
+        });
+      } catch (notificationError) {
+        console.warn('Could not show clock skew notification', notificationError);
+      }
+    };
+    // What a background sign-in saves. Secrets (the new session's CSRF token)
+    // go to the keychain, where the app reads them first; the run store is
+    // plaintext and would leave the app logging out with the old token.
+    const saveRecoveredSetting = async (key, value) => {
+      if (!SECRET_KEYS.has(key)) {
+        await setDataInAsyncStorage(key, value);
+        return;
+      }
+      if (run.isOwner()) {
+        await setSecret(key, value);
+      }
+    };
+    // A dead session is repaired with the saved credentials, paced by a
+    // backoff that lasts for the whole run, not one reconnect.
+    const sessionRecovery = createSessionRecovery({
+      wait: delay => waitForRetry(delay),
+      login: async () =>
+        loginWithSavedCredentials({
+          serverUrl: await getDataFromAsyncStorage('server_url'),
+          fetchRequest: fetch,
+          signal: serviceController.signal,
+          readSetting: getDataFromAsyncStorage,
+          saveSetting: saveRecoveredSetting,
+        }),
+    });
+    // Without usable credentials there is nothing to retry: say so once, stop
+    // sync, and let the app show its login form.
+    const signOut = async message => {
+      await setDataInAsyncStorage('wsStatusMessage', '❌ ' + message);
+      await setDataInAsyncStorage('session_expired', message);
+      try {
+        await notifee.displayNotification({
+          id: 'ClipCascade_Signed_Out_Notification_Id',
+          title: 'ClipCascade is signed out',
+          body: message,
+          android: {
+            channelId: 'ClipCascade_Connection_Status',
+            smallIcon: 'ic_small_icon',
+            pressAction: {id: 'default', launchActivity: 'default'},
+          },
+        });
+      } catch (notificationError) {
+        console.warn('Could not show signed-out notification', notificationError);
+      }
+      // Sync is switched off, so nothing restarts the service into the same
+      // dead session.
+      bridge.requestServiceRunStopSync(runId, true);
+    };
     let clipboardStarted = false;
     const stopClipboard = async () => {
       if (clipboardStarted) {
@@ -258,9 +342,26 @@ module.exports = async (inputData = null) => {
               for (const key of ['server_mode', 'websocket_url', 'stun_url', 'maxsize']) {
                 await setDataInAsyncStorage(key, next[key]);
               }
+              sessionRecovery.reset();
               return next;
             } catch (error) {
               if (!run.isCurrent() || serviceController.signal.aborted || transportStopped) return null;
+              if (error.sessionExpired) {
+                if (!sessionRecovery.failed()) {
+                  await setDataInAsyncStorage('wsStatusMessage', '⏳ Session expired; signing in again…');
+                }
+                const recovery = await sessionRecovery.attempt();
+                if (!run.isCurrent() || serviceController.signal.aborted || transportStopped) return null;
+                if (recovery.outcome === 'signedOut') {
+                  await signOut(recovery.message);
+                  return null;
+                }
+                if (recovery.outcome === 'retry') {
+                  await setDataInAsyncStorage('wsStatusMessage', '❌ Session expired; signing in again failed: ' + recovery.message + '; retrying…');
+                }
+                // Ask the server again: a second expiry waits for the backoff.
+                continue;
+              }
               await setDataInAsyncStorage('wsStatusMessage', '❌ ' + error.message + '; retrying…');
               await waitForRetry();
             }
@@ -477,19 +578,27 @@ module.exports = async (inputData = null) => {
             await setDataInAsyncStorage('wsStatusMessage', '❌ Capture Error: ' + e);
           }
         });
-        DeviceEventEmitter.addListener('CAPTURE_CLIPBOARD_NOW', triggerCaptureNow);
-        const unsubscribeCaptureAction = notifee.onForegroundEvent(async ({type, detail}) => {
-          if (
-            type === EventType.ACTION_PRESS &&
-            detail?.pressAction?.id === 'capture_clipboard_now'
-          ) {
+        // A Quick Settings tile request is buffered natively, because the
+        // tile can be tapped before JavaScript or the connection is ready.
+        // It is collected here: on the event when everything is already up,
+        // otherwise by the poll loop once a connection is ready.
+        const deliverPendingCapture = track(async () => {
+          const pending = NativeBridgeModule.takePendingCaptureSync(isShareTransportReady());
+          if (pending === 'capture') {
             await triggerCaptureNow();
+          } else if (pending === 'expired') {
+            await setDataInAsyncStorage(
+              'wsStatusMessage',
+              '❌ Clipboard not shared: no connection was ready in time. Tap the tile again when connected.',
+            );
           }
         });
+        // The notification's "Share clipboard now" action arrives the same
+        // way (see NotificationEvents.js).
+        DeviceEventEmitter.addListener('CAPTURE_CLIPBOARD_NOW', deliverPendingCapture);
         stopCaptureTriggers = () => {
           stopCaptureTriggers = () => {};
           DeviceEventEmitter.removeAllListeners('CAPTURE_CLIPBOARD_NOW');
-          if (typeof unsubscribeCaptureAction === 'function') unsubscribeCaptureAction();
         };
         // clipboard listener callback
         const clipboardOnChange = clipboardListener.addListener(
@@ -610,7 +719,7 @@ module.exports = async (inputData = null) => {
               await setDataInAsyncStorage('wsStatusMessage', '✅ Connected');
 
               // Subscribe to a topic
-              const receiveClipboardMessage = track(serializeClipboardMessages(async body => {
+              const receiveClipboardMessage = track(serializeClipboardMessages(async (body, receivedAt) => {
                 let generation = clipboardJobs.generation;
                 try {
                   if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
@@ -633,21 +742,29 @@ module.exports = async (inputData = null) => {
                     const unwrapped = await unwrapClipboard(
                       extractTransportEnvelope(body),
                       cipherEnabled,
+                      receivedAt,
                     );
                     cb = unwrapped.payload;
                     type_ = unwrapped.type;
                   } catch (error) {
                     // A relay that ignores no-self-echo returns our own frame.
                     if (isSelfOriginatedRejection(error)) return;
+                    if (isClockSkewRejection(error)) {
+                      await reportClockSkew();
+                      await setDataInAsyncStorage('wsStatusMessage', '⚠️ ' + CLOCK_SKEW_NOTICE);
+                      return;
+                    }
                     throw new Error(
                       `Inbound message rejected: ${error.message}`,
                     );
                   }
 
+                  // A file list is checked for shape and file count first.
+                  // Names are made safe when the files are saved.
+                  if (type_ === 'files') assertInboundFileBatch(cb);
                   // Measured from the encoded payload: oversized content is
                   // rejected before hashing decodes it.
                   if (!(await validateClipboardSize(cb, type_, 'Inbound'))) return;
-                  if (type_ === 'files') assertSafeInboundFileNames(cb);
 
                   // hash clipboard content
                   const hcb = await hashCB(cb, type_);
@@ -706,7 +823,7 @@ module.exports = async (inputData = null) => {
                   );
                 }
                 if (frame.kind !== 'clipboard') return;
-                return receiveClipboardMessage(frame.body);
+                return receiveClipboardMessage(frame.body, Date.now());
               }));
 
               if (enable_websocket_status_notification === 'true') {
@@ -1430,8 +1547,11 @@ module.exports = async (inputData = null) => {
           };
 
           // receive clipboard content P2P
-          const onDataChannelMessage = async (messageJson, peerId) => {
+          const onDataChannelMessage = async (messageJson, peerId, arrivedAt = Date.now()) => {
             try {
+              // For a fragmented transfer this becomes the arrival time of the
+              // first fragment once the transfer is complete.
+              let receivedAt = arrivedAt;
               // Only JSON text frames are accepted. A binary data channel
               // message is a CCB1 frame, which carries no v2 envelope; this
               // client never advertises CCB1, so it is refused, not decoded.
@@ -1519,6 +1639,7 @@ module.exports = async (inputData = null) => {
                     if (entry.fragments.every(frag => frag !== '')) {
                       // Join them all together into one payload
                       cb = entry.fragments.join('');
+                      receivedAt = entry.firstReceivedAt;
                       discardFragment(metadata.id);
                       delete receivingFragments[metadata.id];
                     } else {
@@ -1537,6 +1658,7 @@ module.exports = async (inputData = null) => {
                   await resetReceivingFragments();
                   checkClipboardJob(generation);
                   receivingFragments[metadata.id] = {
+                    firstReceivedAt: arrivedAt,
                     lastReceivedAt: Date.now(),
                     peerId, generation, type: frameType,
                     fragments: Array(metadata.totalFragments).fill(''),
@@ -1552,22 +1674,31 @@ module.exports = async (inputData = null) => {
               // type bound inside it is authoritative, never the frame's.
               let unwrapped;
               try {
-                unwrapped = await unwrapClipboard(extractP2PEnvelope(cb), cipherEnabled);
+                unwrapped = await unwrapClipboard(extractP2PEnvelope(cb), cipherEnabled, receivedAt);
               } catch (error) {
                 if (isSelfOriginatedRejection(error)) return;
+                if (isClockSkewRejection(error)) {
+                  await reportClockSkew();
+                  await resetReceivingFragments();
+                  p2pMsg = '⚠️ ' + CLOCK_SKEW_NOTICE;
+                  await p2pStatusMessageChanged();
+                  return;
+                }
                 throw new Error(`Inbound P2P message rejected: ${error.message}`);
               }
               cb = unwrapped.payload;
               const type_ = unwrapped.type;
 
               checkClipboardJob(generation);
+              // A file list is checked for shape and file count first.
+              // Names are made safe when the files are saved.
+              if (type_ === 'files') assertInboundFileBatch(cb);
               // Measured from the encoded payload: oversized content is
               // rejected before hashing decodes it.
               if (!(await validateClipboardSize(cb, type_, 'Inbound'))) {
                 if (!Object.keys(receivingFragments).length) receivingFragmentStats = null;
                 return;
               }
-              if (type_ === 'files') assertSafeInboundFileNames(cb);
 
               // hash clipboard content
               const hcb = await hashCB(cb, type_);
@@ -1965,12 +2096,13 @@ module.exports = async (inputData = null) => {
               await syncLiveConnectionsCount();
             });
 
-            const receiveMessage = serializeClipboardMessages(async data => {
+            const receiveMessage = serializeClipboardMessages(async (data, arrivedAt) => {
               if (run.isCurrent() && !transportStopped && dataChannels[remotePeerId] === channel) {
-                await onDataChannelMessage(data, remotePeerId);
+                await onDataChannelMessage(data, remotePeerId, arrivedAt);
               }
             }, () => localClipboardEpoch);
-            channel.onmessage = track(e => receiveMessage(e.data));
+            // Stamped on arrival, before the message waits in the serial queue.
+            channel.onmessage = track(e => receiveMessage(e.data, Date.now()));
 
             channel.onclose = track(async () => {
               if (dataChannels[remotePeerId] !== channel) return;
@@ -2109,6 +2241,7 @@ module.exports = async (inputData = null) => {
             }
 
             await processPendingShares();
+            await deliverPendingCapture();
 
             // The shared checker gates requests to once a day and deduplicates
             // concurrent screen/service checks. Never delay clipboard polling.
@@ -2169,10 +2302,18 @@ module.exports = async (inputData = null) => {
                   throw new Error('Files are no longer available. Share them again to retry.');
                 }
                 await reportDownload(`Saving 0 of ${total} ${total === 1 ? 'file' : 'files'}…`, true);
-                for (const [name, content] of entries) {
-                  await NativeBridgeModule.saveBase64Files(
+                // Every name is made safe and unique before the first file
+                // is written, so a bad name cannot stop a batch half-way.
+                // The folder is listed once for the whole batch.
+                const names = planReceivedFileNames(
+                  entries.map(([name]) => name),
+                  await NativeBridgeModule.listDirectoryFileNames(dirPath),
+                );
+                for (const [index, [, content]] of entries.entries()) {
+                  await NativeBridgeModule.saveReceivedFile(
                     dirPath,
-                    JSON.stringify({[name]: typeof content === 'string' ? content : binary.toBase64(content)}),
+                    names[index],
+                    typeof content === 'string' ? content : binary.toBase64(content),
                   );
                   saved += 1;
                   await reportDownload(`Saving ${saved} of ${total} ${total === 1 ? 'file' : 'files'}…`, true);
@@ -2258,7 +2399,7 @@ module.exports = async (inputData = null) => {
           {
             title: 'Share clipboard now',
             pressAction: {
-              id: 'capture_clipboard_now',
+              id: CAPTURE_ACTION_ID,
               launchActivity: 'default',
             },
           },

@@ -316,6 +316,46 @@ describe('protocolV2', () => {
     });
   });
 
+  // The corpus's cipher-on cases. The cipher-off cases cannot see anything
+  // that happens after decryption or in the unauthenticated blob fields,
+  // which is where the runtimes have diverged since. The clock is pinned to
+  // the corpus's now_ms because the bound timestamp inside each ciphertext
+  // cannot be rewritten to "now".
+  describe('shared cross-runtime corpus, cipher on', () => {
+    // eslint-disable-next-line no-undef
+    const corpus = require('../../../ClipCascade_Desktop/src/tests/protocol_corpus.json')
+      .cipher;
+
+    beforeEach(() => {
+      jest.spyOn(Date, 'now').mockReturnValue(corpus.now_ms);
+    });
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    corpus.cases.forEach(c => {
+      test(`${c.name} -> ${c.expect}`, async () => {
+        const call = () =>
+          unwrapInbound({
+            body: {...c.envelope},
+            cipherEnabled: true,
+            hashedPassword: corpus.key_b64,
+            replayCache: new ReplayCache(),
+            allowLegacyV1: false,
+          });
+
+        if (c.expect === 'accept') {
+          await expect(call()).resolves.toEqual({
+            payload: c.expect_payload,
+            type: c.expect_type,
+          });
+        } else {
+          await expect(call()).rejects.toThrow();
+        }
+      });
+    });
+  });
+
   test('self-originated messages are ignored', async () => {
     const env = await wrap('secret-clip');
     await expect(unwrap(env, {localDeviceId: 'sender'})).rejects.toThrow(

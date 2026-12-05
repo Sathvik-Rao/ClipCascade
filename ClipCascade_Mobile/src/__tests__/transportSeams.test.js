@@ -23,8 +23,7 @@ import {
   p2pWireLimit,
   receiveCapabilityMessage,
 } from '../TransferLimits';
-import {assertSafeInboundFileNames, isSafeFileName} from '../FileTransfer';
-import {getSecret} from '../AsyncStorageManagement';
+import {clearSecrets, getSecret} from '../AsyncStorageManagement';
 
 const UUID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 
@@ -192,7 +191,7 @@ describe.each([
     );
     expect(() =>
       validateWebSocketUrl('ws://100.064.0.1/clipsocket'),
-    ).toThrow(/insecure HTTP/);
+    ).toThrow(/Invalid server URL/);
   });
 
   test('refuses other schemes, paths, queries and credentials', () => {
@@ -306,17 +305,94 @@ describe('Keystore-wrapped rows from the upstream build', () => {
     ).toBe('real-secret');
   });
 
-  test('are dropped, never used as the secret, when unwrapping fails', async () => {
-    await AsyncStorage.setItem(
-      'csrf_token',
-      JSON.stringify('keystore:v1:ciphertext'),
-    );
-    NativeModules.NativeBridgeModule.readProtectedValue.mockRejectedValue(
-      new Error('key lost'),
-    );
+  const WRAPPED = JSON.stringify('keystore:v1:ciphertext');
+  const reader = () => NativeModules.NativeBridgeModule.readProtectedValue;
+  const rejection = code => Object.assign(new Error('native failure'), {code});
+
+  test('are dropped, never used as the secret, when they can never be read', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await AsyncStorage.setItem('csrf_token', WRAPPED);
+    reader().mockRejectedValue(rejection('PROTECTED_STORAGE_UNRECOVERABLE'));
     await expect(getSecret('csrf_token')).resolves.toBeNull();
     expect(await AsyncStorage.getItem('csrf_token')).toBeNull();
     expect(Keychain.__store.has('ClipCascade/csrf_token')).toBe(false);
+    warn.mockRestore();
+  });
+
+  test('are kept after a transient failure and migrated by a later read', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const failure of [
+      rejection('PROTECTED_STORAGE_READ'),
+      rejection(undefined),
+      new Error('bridge is shutting down'),
+      'not an error object',
+    ]) {
+      await AsyncStorage.setItem('hashed_password', WRAPPED);
+      reader().mockReset();
+      reader().mockRejectedValueOnce(failure);
+      await expect(getSecret('hashed_password')).resolves.toBeNull();
+      // The wrapped row is still there, and nothing reached the keychain.
+      expect(await AsyncStorage.getItem('hashed_password')).toBe(WRAPPED);
+      expect(Keychain.__store.has('ClipCascade/hashed_password')).toBe(false);
+
+      reader().mockResolvedValueOnce('real-secret');
+      await expect(getSecret('hashed_password')).resolves.toBe('real-secret');
+      expect(await AsyncStorage.getItem('hashed_password')).toBeNull();
+      expect(Keychain.__store.get('ClipCascade/hashed_password').password).toBe(
+        'real-secret',
+      );
+      Keychain.__store.clear();
+    }
+    warn.mockRestore();
+  });
+
+  test('are kept when native code is unavailable or returns nothing', async () => {
+    for (const answer of [null, undefined, '', 42]) {
+      await AsyncStorage.setItem('password', WRAPPED);
+      reader().mockReset();
+      reader().mockResolvedValueOnce(answer);
+      await expect(getSecret('password')).resolves.toBeNull();
+      expect(await AsyncStorage.getItem('password')).toBe(WRAPPED);
+    }
+    const original = NativeModules.NativeBridgeModule.readProtectedValue;
+    delete NativeModules.NativeBridgeModule.readProtectedValue;
+    try {
+      await expect(getSecret('password')).resolves.toBeNull();
+      expect(await AsyncStorage.getItem('password')).toBe(WRAPPED);
+    } finally {
+      NativeModules.NativeBridgeModule.readProtectedValue = original;
+    }
+  });
+
+  test('wrapped ciphertext is never returned or stored as the secret', async () => {
+    await AsyncStorage.setItem('password', WRAPPED);
+    reader().mockResolvedValueOnce('keystore:v1:still-wrapped');
+    await expect(getSecret('password')).resolves.toBeNull();
+    expect(await AsyncStorage.getItem('password')).toBeNull();
+    expect(Keychain.__store.has('ClipCascade/password')).toBe(false);
+  });
+
+  test('a failure is logged without the stored value', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await AsyncStorage.setItem('password', WRAPPED);
+    reader().mockRejectedValueOnce(rejection('PROTECTED_STORAGE_READ'));
+    await getSecret('password');
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).toContain('password');
+    expect(logged).toContain('PROTECTED_STORAGE_READ');
+    expect(logged).not.toContain('ciphertext');
+    warn.mockRestore();
+  });
+
+  test('logout still clears a row that could not be unwrapped', async () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    await AsyncStorage.setItem('password', WRAPPED);
+    reader().mockRejectedValue(rejection('PROTECTED_STORAGE_READ'));
+    await expect(getSecret('password')).resolves.toBeNull();
+    expect(await AsyncStorage.getItem('password')).toBe(WRAPPED);
+    await clearSecrets();
+    expect(await AsyncStorage.getItem('password')).toBeNull();
+    warn.mockRestore();
   });
 });
 
@@ -339,30 +415,6 @@ describe('P2P fragment count against the local receive limit', () => {
   test('a count that cannot fit a small limit is refused before buffering', () => {
     expect(allowsP2PFragmentCount(1024, MAX_RECEIVING_FRAGMENTS, FRAGMENT_SIZE)).toBe(false);
     expect(allowsP2PFragmentCount(1024, 2, FRAGMENT_SIZE)).toBe(true);
-  });
-});
-
-describe('inbound file names', () => {
-  test('plain names are accepted', () => {
-    for (const name of ['report.pdf', '.env', 'a..b', 'résumé (1).txt', 'x'.repeat(255)]) {
-      expect(isSafeFileName(name)).toBe(true);
-    }
-  });
-
-  test('paths, dot names, control characters, and long names are refused', () => {
-    for (const name of [
-      '', '.', '..', '../evil', 'a/b', 'a\\b', 'nul\u0000.txt', 'line\nbreak',
-      'del\u007f', 'c1\u0085', 'x'.repeat(256), 7,
-    ]) {
-      expect(isSafeFileName(name)).toBe(false);
-    }
-  });
-
-  test('a file list with one unsafe name is refused as a whole', () => {
-    expect(() => assertSafeInboundFileNames(JSON.stringify({'ok.txt': 'aGk=', '../x': 'aGk='})))
-      .toThrow('unsafe file name');
-    expect(() => assertSafeInboundFileNames('[]')).toThrow('invalid file list');
-    expect(() => assertSafeInboundFileNames(JSON.stringify({'ok.txt': 'aGk='}))).not.toThrow();
   });
 });
 

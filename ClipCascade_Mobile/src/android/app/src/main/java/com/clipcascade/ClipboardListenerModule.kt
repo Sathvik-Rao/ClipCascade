@@ -20,6 +20,11 @@ import com.facebook.react.modules.core.DeviceEventManagerModule
 class ClipboardListenerModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
 
+    companion object {
+        /** How long an explicit capture waits for MainActivity to get focus. */
+        private const val FOCUS_WAIT_MS = 10_000L
+    }
+
     private var clipboardManager: ClipboardManager =
         reactContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var listener: ClipboardManager.OnPrimaryClipChangedListener? = null
@@ -80,9 +85,19 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) :
 
     /**
      * Explicit one-shot capture (tile / notification action / UI button).
+     *
+     * The tile and the notification action ask for it while MainActivity is
+     * still coming to the front. Android refuses a clipboard read until the
+     * window has focus, so the read waits for it (see WindowFocus).
      */
     @ReactMethod
     fun captureNow() {
+        WindowFocus.whenFocused(FOCUS_WAIT_MS) {
+            reactApplicationContext.runOnNativeModulesQueueThread { capture() }
+        }
+    }
+
+    private fun capture() {
         try {
             ClipboardObservations.capture(clipboardManager.primaryClip, reactApplicationContext.contentResolver)
                 ?.let {

@@ -53,29 +53,49 @@ export const setSecret = async (key, value) => {
   await AsyncStorage.removeItem(key);
 };
 
+// Rejection code the native helper uses when a wrapped row can never be read:
+// it is malformed, its Keystore key no longer exists, or it does not
+// authenticate under that key.
+const PROTECTED_STORAGE_UNRECOVERABLE = 'PROTECTED_STORAGE_UNRECOVERABLE';
+
 /**
  * Unwrap a value that the native ProtectedStorage helper left in AsyncStorage.
- * Returns null when it cannot be unwrapped (key lost, module missing); the
- * caller then drops the row instead of treating ciphertext as the secret.
+ *
+ * Returns {value} on success. Otherwise returns {value: null, discard}, where
+ * discard says whether the row is permanently unreadable. Only then may the
+ * caller delete it. Any other failure (a bridge error, a busy or locked
+ * Keystore, the module not being ready) can be transient: deleting the row
+ * then would silently throw away the saved password or encryption key during
+ * the upgrade from the upstream build, so the row is kept and the next read
+ * tries again. Wrapped ciphertext is never returned as the secret.
  */
 const readNativeProtectedValue = async key => {
+  let value;
   try {
     const reader = NativeModules.NativeBridgeModule?.readProtectedValue;
     if (typeof reader !== 'function') {
-      return null;
+      return {value: null, discard: false};
     }
-    const value = await reader(key);
-    if (
-      typeof value !== 'string' ||
-      isEmptySecret(value) ||
-      value.startsWith(PROTECTED_STORAGE_PREFIX)
-    ) {
-      return null;
-    }
-    return value;
-  } catch {
-    return null;
+    value = await reader(key);
+  } catch (error) {
+    const discard = error?.code === PROTECTED_STORAGE_UNRECOVERABLE;
+    // The key name and error code only; never the stored value.
+    console.warn(
+      `Could not unwrap protected value "${key}" (${error?.code || 'error'}); ` +
+        (discard ? 'discarding it' : 'keeping it to retry'),
+    );
+    return {value: null, discard};
   }
+  if (typeof value === 'string' && value.startsWith(PROTECTED_STORAGE_PREFIX)) {
+    // Unwrapping produced another wrapped value; it cannot be unwrapped again.
+    return {value: null, discard: true};
+  }
+  if (typeof value !== 'string' || isEmptySecret(value)) {
+    // Native code found no usable row where this side has just read one, for
+    // example because its database read failed. Not proof the row is bad.
+    return {value: null, discard: false};
+  }
+  return {value, discard: false};
 };
 
 /**
@@ -112,7 +132,12 @@ export const getSecret = async key => {
     typeof parsed === 'string' &&
     parsed.startsWith(PROTECTED_STORAGE_PREFIX)
   ) {
-    parsed = await readNativeProtectedValue(key);
+    const unwrapped = await readNativeProtectedValue(key);
+    if (unwrapped.value === null && !unwrapped.discard) {
+      // Leave the row in place so a later read can migrate it.
+      return null;
+    }
+    parsed = unwrapped.value;
   }
   if (!isEmptySecret(parsed)) {
     await setSecret(key, parsed);

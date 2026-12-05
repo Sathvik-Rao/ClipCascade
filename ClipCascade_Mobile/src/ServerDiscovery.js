@@ -2,6 +2,35 @@ import {validateServerUrl, validateWebSocketUrl} from './networkPolicy';
 
 const ENDPOINTS = {P2P: '/p2psignaling', P2S: '/clipsocket'};
 
+// Scheme, host, port and path of an http(s) URL, parsed by hand rather than
+// with React Native's URL polyfill. A missing port is the scheme's default:
+// OkHttp leaves a default port out of the URL it reports, so a server saved
+// as "https://host:443" is redirected to "https://host/login".
+const URL_PARTS =
+  /^(https?):\/\/([^/?#:@\\]+)(?::([0-9]+))?(\/[^?#]*)?(?:[?#][^]*)?$/i;
+
+function urlParts(url) {
+  const match = URL_PARTS.exec(String(url || ''));
+  if (!match) {
+    return null;
+  }
+  const scheme = match[1].toLowerCase();
+  const port = Number(match[3] || (scheme === 'https' ? 443 : 80));
+  return {
+    origin: `${scheme}://${match[2].toLowerCase()}:${port}`,
+    path: match[4] || '/',
+  };
+}
+
+// The login page of this server, not a page of the same name elsewhere.
+function isLoginPage(url, base) {
+  const page = urlParts(url);
+  const server = urlParts(base);
+  return Boolean(
+    page && server && page.origin === server.origin && page.path === '/login',
+  );
+}
+
 // Authentication and transport configuration have separate lifetimes.
 export async function discoverServer(saved, fetchRequest = fetch, signal) {
   // Every discovery runs the cleartext policy again: the service calls this on
@@ -22,6 +51,18 @@ export async function discoverServer(saved, fetchRequest = fetch, signal) {
         method: 'GET', credentials: 'include', signal: controller.signal,
         headers: {'Cache-Control': 'no-cache'},
       });
+      // A dead session answers with 401/403, or with a redirect to the login
+      // page that fetch follows and reports as an ordinary 200.
+      if (
+        response.status === 401 ||
+        response.status === 403 ||
+        isLoginPage(response.url, base)
+      ) {
+        const error = new Error('The server no longer accepts this session');
+        error.status = response.status;
+        error.sessionExpired = true;
+        throw error;
+      }
       if (!response.ok) {
         const error = new Error(`Server discovery failed (${response.status})`);
         error.status = response.status;

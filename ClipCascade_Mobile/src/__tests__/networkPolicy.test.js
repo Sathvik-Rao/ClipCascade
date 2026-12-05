@@ -39,7 +39,7 @@ describe('networkPolicy (Tailscale / private mesh)', () => {
     expect(isPrivateOrMeshHost('010.0.0.1')).toBe(false);
     expect(isPrivateOrMeshHost('192.168.01.1')).toBe(false);
     expect(() => validateServerUrl('http://100.064.0.1:8080')).toThrow(
-      /insecure HTTP/,
+      /Invalid server URL/,
     );
     // Plain zero octets are still legitimate.
     expect(isPrivateOrMeshHost('10.0.0.1')).toBe(true);
@@ -110,7 +110,7 @@ describe('networkPolicy (Tailscale / private mesh)', () => {
 
     test('still rejects leading-zero octets', () => {
       expect(() => validateServerUrl('http://100.064.0.1:8080')).toThrow(
-        /insecure HTTP/,
+        /Invalid server URL/,
       );
     });
   });

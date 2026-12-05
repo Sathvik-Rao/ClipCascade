@@ -75,9 +75,19 @@
       
       <service
         android:name="app.notifee.core.ForegroundService"
-        android:foregroundServiceType="remoteMessaging" 
-        android:exported="false" 
+        android:foregroundServiceType="remoteMessaging"
+        android:exported="false"
         tools:replace="android:foregroundServiceType"/>
+
+      <!-- Notifee declares this activity exported with no permission, so any
+           app on the phone could start it with a made-up notification tap and
+           reach the notification handlers ("Share clipboard now", open a
+           download folder). Notifications start it through PendingIntents,
+           which work with an activity that is not exported. -->
+      <activity
+        android:name="app.notifee.core.NotificationReceiverActivity"
+        android:exported="false"
+        tools:replace="android:exported" />
 
       <receiver
         android:name=".BootReceiver"
