@@ -25,7 +25,6 @@ import {
 import { useEffect, useState, useRef } from 'react';
 
 import CheckBox from '@react-native-community/checkbox';
-import Clipboard from '@react-native-clipboard/clipboard';
 
 import notifee from '@notifee/react-native';
 import { pbkdf2 } from '@react-native-module/pbkdf2';
@@ -37,18 +36,20 @@ import {
 } from '@react-native-documents/picker';
 
 import { sha3_512 } from 'js-sha3';
-import { DOMParser } from 'react-native-html-parser';
 
 import {
   setDataInAsyncStorage,
   getDataFromAsyncStorage,
   clearAsyncStorage,
+  clearSecrets,
 } from './AsyncStorageManagement';
 import StartForegroundService from './StartForegroundService';
+import {trimEdges, validateServerUrl} from './networkPolicy';
+import {GITHUB_URL, HELP_URL, openDonateLink} from './ProjectLinks';
 import {stopServiceRun} from './ServiceLifecycle';
 import {serviceStatus} from './ServiceStatus';
 import {LIMIT_UNITS, NO_LOCAL_LIMIT, formatClipboardLimit, parseClipboardLimit} from './ClipboardLimit';
-import {authenticateSession} from './LoginSession';
+import {authenticateSession, parseLoginCsrfToken} from './LoginSession';
 import {APP_VERSION} from './AppVersion';
 import {
   getDownloadDirectory,
@@ -68,6 +69,11 @@ import {
   saveDevicePreference,
   waitForPreferenceWrites,
 } from './DevicePreferences';
+
+// An Error's message without the "Error: " that String(error) adds, so a
+// message shown after our own "Error: " prefix does not say it twice.
+const errorText = error =>
+  error instanceof Error ? error.message : String(error);
 
 const isCancel = error =>
   isErrorWithCode(error) && error.code === errorCodes.OPERATION_CANCELED;
@@ -94,6 +100,8 @@ const isCancel = error =>
  * (file) FileTransfer.js
  * (file) HeadlessTask.js
  * (file) LoginSession.js
+ * (file) networkPolicy.js
+ * (file) protocolV2.js
  * (file) RelayRecipients.js
  * (file) ServerDiscovery.js
  * (file) ServiceLifecycle.js
@@ -107,7 +115,6 @@ const isCancel = error =>
  * (file) index.js
  *
  * Android native code
- * (file) android/app/src/main/aidl/com/clipcascade/IPermissionGrantService.aidl
  * (file) android/app/src/main/java/com/clipcascade/AsyncStorageBridge.kt
  * (file) android/app/src/main/java/com/clipcascade/BootReceiver.kt
  * (file) android/app/src/main/java/com/clipcascade/ClipboardContent.kt
@@ -115,20 +122,20 @@ const isCancel = error =>
  * (file) android/app/src/main/java/com/clipcascade/ClipboardListenerModule.kt
  * (file) android/app/src/main/java/com/clipcascade/ClipboardListenerPackage.kt
  * (file) android/app/src/main/java/com/clipcascade/ClipboardObservations.kt
+ * (file) android/app/src/main/java/com/clipcascade/ClipboardTileService.kt
  * (file) android/app/src/main/java/com/clipcascade/HeadlessTaskService.kt
+ * (file) android/app/src/main/java/com/clipcascade/InternalIntents.kt
  * (file) android/app/src/main/java/com/clipcascade/MainActivity.kt
  * (file) android/app/src/main/java/com/clipcascade/MainApplication.kt
  * (file) android/app/src/main/java/com/clipcascade/NativeBridgeModule.kt
  * (file) android/app/src/main/java/com/clipcascade/NativeBridgePackage.kt
  * (file) android/app/src/main/java/com/clipcascade/NativeStompSocket.kt
  * (file) android/app/src/main/java/com/clipcascade/PendingShares.kt
- * (file) android/app/src/main/java/com/clipcascade/PermissionGrantService.kt
  * (file) android/app/src/main/java/com/clipcascade/ProtectedStorage.kt
  * (file) android/app/src/main/java/com/clipcascade/ScheduleService.kt
  * (file) android/app/src/main/java/com/clipcascade/ServerTls.kt
  * (file) android/app/src/main/java/com/clipcascade/ServerTlsModule.kt
  * (file) android/app/src/main/java/com/clipcascade/ServiceRunRegistry.kt
- * (file) android/app/src/main/java/com/clipcascade/ShizukuPermissionsModule.kt
  *
  * App identity and dependencies
  * (file) package.json
@@ -295,66 +302,6 @@ export default function App() {
         'Your setup guide preference could not be saved. It may reset when you reopen the app.',
       ));
   };
-  const [copiedCommand, setCopiedCommand] = useState('');
-  const [showShizukuSetup, setShowShizukuSetup] = useState(false);
-  const [grantingPermissions, setGrantingPermissions] = useState(false);
-  const [permissionsGranted, setPermissionsGranted] = useState(false);
-  const [permissionSetupStatus, setPermissionSetupStatus] = useState('');
-  const permissionSetupPending = useRef(false);
-  const runShizukuPermissionSetup = async () => {
-    if (permissionSetupPending.current) return;
-    permissionSetupPending.current = true;
-    setGrantingPermissions(true);
-    setPermissionsGranted(false);
-    setPermissionSetupStatus('Waiting for Shizuku. Allow ClipCascade access when prompted.');
-    try {
-      const result = await NativeModules.ShizukuPermissions.grantPermissions();
-      if (result.readLogs && result.overlay) {
-        setPermissionsGranted(true);
-        setPermissionSetupStatus('Permissions granted. Close ClipCascade to apply them, then reopen it and start sync. Allow log access when Android asks.');
-      } else {
-        const missing = [
-          !result.readLogs && 'READ_LOGS',
-          !result.overlay && 'drawing over other apps',
-        ].filter(Boolean).join(' and ');
-        setPermissionSetupStatus(`Still missing: ${missing}. ${result.error || 'Check Shizuku and retry, or use the ADB commands below.'}`);
-      }
-    } catch (error) {
-      setPermissionSetupStatus(error.message || 'Unable to grant permissions. Check Shizuku and try again.');
-    } finally {
-      permissionSetupPending.current = false;
-      setGrantingPermissions(false);
-    }
-  };
-  const grantPermissionsWithShizuku = () => Alert.alert(
-    'Grant permissions and close ClipCascade?',
-    'Android may close ClipCascade as soon as permissions are granted, stopping sync. Reopen the app manually, start sync, and allow log access when Android asks. If the app stays open, use “Close app to apply permissions”.',
-    [
-      {text: 'Cancel', style: 'cancel'},
-      {text: 'Continue', onPress: runShizukuPermissionSetup},
-    ],
-  );
-  const closeAppWithShizuku = () => Alert.alert(
-    'Close ClipCascade?',
-    'ClipCascade will close and sync will stop. Reopen the app manually, start sync, and allow log access when Android asks.',
-    [
-      {text: 'Cancel', style: 'cancel'},
-      {text: 'Close app', onPress: async () => {
-        if (permissionSetupPending.current) return;
-        permissionSetupPending.current = true;
-        setGrantingPermissions(true);
-        setPermissionSetupStatus('Closing ClipCascade…');
-        try {
-          await NativeModules.ShizukuPermissions.forceStopApp();
-        } catch (error) {
-          setPermissionSetupStatus(`${error.message || 'Unable to close ClipCascade.'} You can force stop it from Android App info, then reopen it.`);
-        } finally {
-          permissionSetupPending.current = false;
-          setGrantingPermissions(false);
-        }
-      }},
-    ],
-  );
   const [isChangingSync, setIsChangingSync] = useState(false);
   const dashboardColors = {
     backgroundColor: isDark ? '#111827' : '#f3f6fa',
@@ -373,7 +320,6 @@ export default function App() {
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   const [newVersionAvailable, setNewVersionAvailable] = useState([false, '']);
-  const [donateUrl, setDonateUrl] = useState(null);
 
   // Constants
   const MAX_LOGIN_AUTO_RETRY = 3; // Retry login attempts
@@ -381,11 +327,21 @@ export default function App() {
   const LOGOUT_URL = '/logout';
   const CSRF_URL = '/csrf-token';
   const VALIDATE_URL = '/validate-session';
-  const GITHUB_URL = 'https://github.com/Sathvik-Rao/ClipCascade';
   const APP_NAME = 'ClipCascade';
-  const HELP_URL = `${GITHUB_URL}/blob/main/README.md`;
-  const METADATA_URL =
-    'https://raw.githubusercontent.com/Sathvik-Rao/ClipCascade/main/metadata.json';
+
+  // The donation link is looked up only when the user asks for it.
+  const donateInProgressRef = useRef(false);
+  const openDonate = async () => {
+    if (donateInProgressRef.current) return;
+    donateInProgressRef.current = true;
+    try {
+      await openDonateLink({openUrl: url => Linking.openURL(url)});
+    } catch (error) {
+      Alert.alert('Donate', 'Could not open the donation link. Check your connection and try again.');
+    } finally {
+      donateInProgressRef.current = false;
+    }
+  };
 
   useEffect(() => {
     setUpdateFocused(true);
@@ -607,7 +563,7 @@ export default function App() {
           await setDataInAsyncStorage('p2pStatusMessage', '');
           //validate session
           setLoadingPageMessage('Verifying Session...');
-          validResult = await validateSession(data_s);
+          const validResult = await validateSession(data_s);
           setEnableLoadingPage(false);
           if (validResult[0]) {
             //enable websocket page
@@ -635,19 +591,6 @@ export default function App() {
               }
             }
           }
-        }
-
-        try {
-          const response = await fetchTimeout(METADATA_URL);
-          if (!response.ok) {
-            throw new Error('Network response was not ok');
-          }
-          const data = await response.json();
-          if (data) {
-            setDonateUrl(data.funding);
-          }
-        } catch (e) {
-          // Silent catch
         }
       } catch (e) {
         setInItError([true, e.message]);
@@ -677,6 +620,8 @@ export default function App() {
       };
       clearWSStatusMessage();
     };
+    // Initialization intentionally runs once on mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Generate a PBKDF2 hash to create an encryption key.
@@ -715,6 +660,14 @@ export default function App() {
   // Function to validate session
   const validateSession = async data_s => {
     try {
+      // Re-check the stored URL before contacting it. The cleartext policy is
+      // applied when a server is saved at login, but a cold start restores the
+      // URL straight from storage — so a value written by an older build (or
+      // tampered with on a rooted device) would otherwise reach the network
+      // without ever passing the gate. Android permits cleartext app-wide, so
+      // this check is the only thing standing in front of it.
+      validateServerUrl(data_s.server_url);
+
       const response = await fetchTimeout(data_s.server_url + VALIDATE_URL, {
         method: 'GET',
       });
@@ -740,16 +693,7 @@ export default function App() {
         serverUrl: data_s.server_url,
         username: data_s.username,
         password: password_s,
-        parseCsrfToken: html => {
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          const inputs = doc.getElementsByTagName('input');
-          for (let i = 0; i < inputs.length; i++) {
-            if (inputs[i].getAttribute('name') === '_csrf') {
-              return inputs[i].getAttribute('value');
-            }
-          }
-          return '';
-        },
+        parseCsrfToken: parseLoginCsrfToken,
       });
       if (authentication.ok) {
         // get CSRF token
@@ -759,7 +703,7 @@ export default function App() {
 
         // Hash the password for encryption
         if (data_s.cipher_enabled === 'true') {
-          hashResult = await hash(data_s, password);
+          const hashResult = await hash(data_s, password);
           data_s = hashResult[2];
           if (!hashResult[0]) {
             return [
@@ -781,7 +725,7 @@ export default function App() {
       if (error.name === 'AbortError') {
         return [false, 'Error: Request timed out', data_s];
       }
-      return [false, 'Error: ' + error, data_s];
+      return [false, 'Error: ' + errorText(error), data_s];
     }
   };
 
@@ -801,48 +745,68 @@ export default function App() {
     }
   };
 
-  // Logout
+  // Logout — fail-closed: only leave the session UI after secrets are wiped.
   const logout = async () => {
+    let secretsCleared = false;
     try {
       setWsPageMessage('⌛ Please wait...');
       await stopServiceRun(NativeBridgeModule);
-      await setDataInAsyncStorage('password', '');
+      const csrf = await getDataFromAsyncStorage('csrf_token');
       if (wsIsRunning === 'true') {
         setWsIsRunning('false');
       }
 
-      const formData = new URLSearchParams();
-      formData.append('_csrf', await getDataFromAsyncStorage('csrf_token'));
+      try {
+        const formData = new URLSearchParams();
+        formData.append('_csrf', csrf || '');
 
-      const response = await fetchTimeout(data.server_url + LOGOUT_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: formData.toString(),
-      });
+        const response = await fetchTimeout(data.server_url + LOGOUT_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: formData.toString(),
+        });
 
-      if (response.status == 204) {
-        setWsPageMessage('✅ Logout successful: ' + response.status);
-      } else {
-        setWsPageMessage('❌ Logout failed: ' + response.status);
+        if (response.status == 204) {
+          setWsPageMessage('✅ Logout successful: ' + response.status);
+        } else {
+          setWsPageMessage('❌ Logout failed: ' + response.status);
+        }
+      } catch (error) {
+        if (error.name === 'AbortError') {
+          setWsPageMessage('❌ Error: Request timed out');
+        } else {
+          setWsPageMessage('❌ Error: ' + errorText(error));
+        }
       }
 
-      await setDataInAsyncStorage('csrf_token', '');
-      await setDataInAsyncStorage('hashed_password', '');
+      await clearSecrets();
+      secretsCleared = true;
+    } catch (error) {
+      setWsPageMessage(
+        '❌ Logout incomplete: could not wipe local secrets. ' + error,
+      );
+    } finally {
+      if (!secretsCleared) {
+        try {
+          await clearSecrets();
+          secretsCleared = true;
+        } catch (error) {
+          // Fail-closed: keep session UI so the user retries wipe/logout.
+          setWsPageMessage(
+            '❌ Logout blocked: secrets still present. Retry logout. ' + error,
+          );
+          return;
+        }
+      }
+
       setData(previous => ({...previous, csrf_token: '', hashed_password: ''}));
+      setWsIsRunning('false');
       setEnableWSPage(false);
       setEnableLoginPage(true);
       setLoginStatusMessage('');
-
-      // clear cookies if any
       NativeBridgeModule.clearCookies();
-    } catch (error) {
-      if (error.name === 'AbortError') {
-        setWsPageMessage('❌ Error: Request timed out');
-      } else {
-        setWsPageMessage('❌ Error: ' + error);
-      }
     }
   };
 
@@ -862,11 +826,20 @@ export default function App() {
       'fileDownloadStatus',
       'fileDownloadInProgress',
       'downloadFiles',
+      'session_expired',
     ];
 
     while (isMountedRef.current) {
       const json = NativeBridgeModule.getFlagsSync(POLL_KEYS);
       const latest = JSON.parse(json);
+      if (latest.session_expired) {
+        // The sync service found the session gone and could not log in again.
+        // Show the login form once; the notice is cleared so it is not repeated.
+        await setDataInAsyncStorage('session_expired', '');
+        setEnableWSPage(false);
+        setEnableLoginPage(true);
+        setLoginStatusMessage('❌ ' + latest.session_expired);
+      }
       setAvailableFileCount(Number(latest.availableFileCount) || 0);
       setFileDownloadStatus(latest.fileDownloadStatus || '');
       setIsDownloadingFiles(latest.fileDownloadInProgress === 'true' || latest.downloadFiles === 'true');
@@ -922,7 +895,7 @@ export default function App() {
       }
     } catch (error) {
       setWsIsRunning((await getDataFromAsyncStorage('wsIsRunning')) || 'false');
-      setWsPageMessage('❌ Error: ' + error);
+      setWsPageMessage('❌ Error: ' + errorText(error));
     } finally {
       try {
         await setDataInAsyncStorage('enableWSButton', 'true');
@@ -1005,7 +978,7 @@ export default function App() {
               await notifee.cancelNotification(UPDATE_NOTIFICATION_ID);
             }
             if (field === 'update_notifications' && value === 'true') {
-              await presentUpdate();
+              await checkForUpdates({force: true});
             }
           })
           .catch(async e => {
@@ -1018,7 +991,7 @@ export default function App() {
           });
       }
     } catch (e) {
-      setLoginStatusMessage('❌ Error: ' + e);
+      setLoginStatusMessage('❌ Error: ' + errorText(e));
     }
   };
 
@@ -1117,8 +1090,8 @@ export default function App() {
         data_s = { ...data };
       }
 
-      // remove trailing slashes in server_url
-      data_s.server_url = data_s.server_url.replace(/\/+$/, '');
+      // normalize + enforce private/mesh HTTP policy (Tailscale / LAN)
+      data_s.server_url = validateServerUrl(data_s.server_url);
 
       await NativeModules.ServerTlsModule.configure(
         data_s.server_url,
@@ -1170,7 +1143,7 @@ export default function App() {
         setWsPageP2PMessage('');
       }
     } catch (e) {
-      setLoginStatusMessage('❌ Error: ' + e);
+      setLoginStatusMessage('❌ Error: ' + errorText(e));
     } finally {
       loginInProgressRef.current = false;
       setIsLoggingIn(false);
@@ -1403,7 +1376,7 @@ export default function App() {
               style={styles.input}
               value={data.server_url}
               onChangeText={text =>
-                handleInputChange('server_url', text.trim())
+                handleInputChange('server_url', trimEdges(text))
               }
               autoCapitalize="none"
             />
@@ -1604,8 +1577,8 @@ export default function App() {
                 <View style={styles.row}>
                   <InfoLabel
                     style={styles.label}
-                    label="Start on device restart (disable if the READ_LOGS permission is granted via ADB):"
-                    info={"Starts ClipCascade after your device restarts. Off by default.\n\nNote: keep this disabled if you granted READ_LOGS via ADB for automatic clipboard monitoring, to avoid interfering with the permission prompt. After restarting, open ClipCascade manually and allow the log-access prompt when shown."}
+                    label="Start on device restart:"
+                    info={"Starts ClipCascade after your device restarts. Off by default."}
                   />
                   <CheckBox
                     disabled={isLoggingIn}
@@ -1675,14 +1648,9 @@ export default function App() {
             >
               <Text style={styles.footerText}>HELP</Text>
             </TouchableOpacity>
-            {donateUrl && (
-              <TouchableOpacity
-                style={styles.spacing}
-                onPress={() => Linking.openURL(donateUrl)}
-              >
-                <Text style={styles.footerText}>DONATE</Text>
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity style={styles.spacing} onPress={openDonate}>
+              <Text style={styles.footerText}>DONATE</Text>
+            </TouchableOpacity>
           </View>
           <Text style={styles.versionText}>
             v{APP_VERSION}
@@ -1757,6 +1725,25 @@ export default function App() {
                   {isChangingSync ? 'Please wait…' : wsIsRunning === 'true' ? 'Stop sync' : 'Start sync'}
                 </Text>
               </TouchableOpacity>
+              {/* Explicit capture (no READ_LOGS/overlay) */}
+              {wsIsRunning === 'true' && (
+                <TouchableOpacity
+                  accessibilityRole="button"
+                  style={[styles.guideSettingsButton, {borderColor: cardColors.borderColor}]}
+                  onPress={() => {
+                    try {
+                      const {ClipboardListener} = NativeModules;
+                      if (ClipboardListener?.captureNow) {
+                        ClipboardListener.captureNow();
+                      }
+                    } catch (e) {
+                      setWsPageMessage('❌ Capture failed: ' + e);
+                    }
+                  }}
+                >
+                  <Text style={actionText}>📋 Share clipboard now</Text>
+                </TouchableOpacity>
+              )}
             </View>
             {newVersionAvailable[0] && (
               <View style={[styles.updateCard, cardColors]}>
@@ -1821,7 +1808,7 @@ export default function App() {
                 <Text style={actionText}>{showSetupGuide ? 'Hide' : 'Show'}</Text>
               </TouchableOpacity>
               <Text style={[styles.cardBody, secondaryText]}>
-                Share manually, enable automatic sharing, and keep sync running.
+                Share manually and keep sync running.
               </Text>
               {showSetupGuide && (
                 <View>
@@ -1837,93 +1824,23 @@ export default function App() {
                       Or tap “ClipCascade” instead of “Copy” when selecting text.
                     </Text>
                     <Text style={[styles.guideText, secondaryText]}>
-                      On Android 10+, automatic sending from the background is restricted. To enable it, follow the ADB setup below. Receiving still works automatically while sync is running.
+                      On Android 10+, apps cannot read the clipboard from the background, so sending is explicit. Receiving still works automatically while sync is running.
                     </Text>
                   </View>
 
                   <View style={[styles.guideSection, styles.guideDivider, {borderColor: cardColors.borderColor}]}>
                     <Text accessibilityRole="header" style={[styles.guideSectionTitle, {color: dashboardColors.color}]}>
-                      Share automatically · ADB setup
+                      Share clipboard explicitly
                     </Text>
                     <Text style={[styles.guideText, secondaryText]}>
-                      Works with or without root. Run these commands in order from a computer with ADB connected to your phone.
+                      ClipCascade no longer uses READ_LOGS or draw-over-apps overlay capture. Use one of:
                     </Text>
-                    <TouchableOpacity
-                      accessibilityRole="button"
-                      accessibilityState={{expanded: showShizukuSetup}}
-                      style={styles.shizukuToggle}
-                      onPress={() => setShowShizukuSetup(visible => !visible)}
-                    >
-                      <Text style={[actionText, styles.shizukuLink]}>No computer to run ADB? (Shizuku)</Text>
-                    </TouchableOpacity>
-                    {showShizukuSetup && (
-                      <View>
-                        <Text style={[styles.guideText, secondaryText]}>
-                          Install and start Shizuku, then tap the button and allow ClipCascade access. On Android 11+, Shizuku can start using wireless debugging without a computer. Shizuku is only needed for setup.
-                        </Text>
-                        <TouchableOpacity
-                          accessibilityRole="link"
-                          style={styles.guideSettingsButton}
-                          onPress={() => Linking.openURL('https://shizuku.rikka.app/guide/setup/')}
-                        >
-                          <Text style={actionText}>Shizuku installation and setup</Text>
-                        </TouchableOpacity>
-                        <TouchableOpacity
-                          accessibilityRole="button"
-                          accessibilityState={{disabled: grantingPermissions, busy: grantingPermissions}}
-                          disabled={grantingPermissions}
-                          style={[styles.guideSettingsButton, {borderColor: cardColors.borderColor}]}
-                          onPress={grantPermissionsWithShizuku}
-                        >
-                          <Text style={actionText}>{grantingPermissions ? 'Granting permissions…' : 'Grant permissions using Shizuku'}</Text>
-                        </TouchableOpacity>
-                        {!!permissionSetupStatus && (
-                          <Text accessibilityLiveRegion="polite" style={[styles.guideText, secondaryText]}>
-                            {permissionSetupStatus}
-                          </Text>
-                        )}
-                        {permissionsGranted && (
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityState={{disabled: grantingPermissions, busy: grantingPermissions}}
-                            disabled={grantingPermissions}
-                            style={[styles.guideSettingsButton, {borderColor: cardColors.borderColor}]}
-                            onPress={closeAppWithShizuku}
-                          >
-                            <Text style={actionText}>Close app to apply permissions</Text>
-                          </TouchableOpacity>
-                        )}
-                      </View>
-                    )}
-                    {[
-                      ['1. Allow clipboard monitoring', 'adb -d shell pm grant com.clipcascade android.permission.READ_LOGS', 'Grants READ_LOGS so ClipCascade can detect clipboard access events in Android’s system logs and trigger automatic clipboard monitoring. This does not change how content is received.'],
-                      ['2. Allow drawing over other apps', 'adb -d shell appops set com.clipcascade SYSTEM_ALERT_WINDOW allow', 'Allows ClipCascade to briefly focus a small overlay to read clipboard content when Android restricts background access. You can also grant this permission in Android settings under Drawing over other apps.'],
-                      ['3. Stop the app to apply permissions', 'adb -d shell am force-stop com.clipcascade', 'Stops ClipCascade so it can restart with the new permissions. After running this command, reopen the app and start sync.'],
-                    ].map(([title, command, info]) => (
-                      <View key={command} style={styles.adbStep}>
-                        <View style={styles.adbStepHeader}>
-                          <InfoLabel
-                            style={[styles.guideText, styles.adbStepTitle, {color: dashboardColors.color}]}
-                            label={title}
-                            info={info}
-                          />
-                          <TouchableOpacity
-                            accessibilityRole="button"
-                            accessibilityLabel={`Copy command: ${title}`}
-                            style={styles.copyCommand}
-                            onPress={() => {
-                              Clipboard.setString(command);
-                              setCopiedCommand(command);
-                            }}
-                          >
-                            <Text style={actionText} accessibilityLiveRegion="polite">{copiedCommand === command ? 'Copied' : 'Copy'}</Text>
-                          </TouchableOpacity>
-                        </View>
-                        <ScrollView horizontal style={[styles.commandBox, {backgroundColor: dashboardColors.backgroundColor}]}>
-                          <Text selectable style={[styles.commandText, secondaryText]}>{command}</Text>
-                        </ScrollView>
-                      </View>
-                    ))}
+                    <Text style={[styles.guideText, secondaryText]}>
+                      1. Android Share sheet <Text style={styles.sharingArrow}>➜</Text> ClipCascade (text, images, files){'\n'}
+                      2. Quick Settings tile “ClipCascade” <Text style={styles.sharingArrow}>➜</Text> Share clipboard now{'\n'}
+                      3. The “Share clipboard now” action on the sync notification{'\n'}
+                      4. The “Share clipboard now” button above while sync is running
+                    </Text>
                   </View>
 
                   <View style={[styles.guideSection, styles.guideDivider, {borderColor: cardColors.borderColor}]}>
@@ -1966,14 +1883,9 @@ export default function App() {
             >
               <Text style={styles.footerText}>HELP</Text>
             </TouchableOpacity>
-            {donateUrl && (
-              <TouchableOpacity
-                style={styles.spacing}
-                onPress={() => Linking.openURL(donateUrl)}
-              >
-                <Text style={styles.footerText}>DONATE</Text>
-              </TouchableOpacity>
-            )}
+            <TouchableOpacity style={styles.spacing} onPress={openDonate}>
+              <Text style={styles.footerText}>DONATE</Text>
+            </TouchableOpacity>
             <TouchableOpacity
               style={styles.spacing}
               onPress={() => Linking.openURL(data.server_url)}
@@ -2049,14 +1961,6 @@ const styles = StyleSheet.create({
   guideSectionTitle: {fontSize: 16, lineHeight: 24, fontWeight: '600'},
   sharingArrow: {fontSize: 15, fontWeight: '400'},
   guideText: {fontSize: 14, lineHeight: 22, paddingVertical: 2, marginTop: 6},
-  shizukuToggle: {alignSelf: 'flex-start', paddingVertical: 8},
-  shizukuLink: {fontSize: 13, textDecorationLine: 'underline'},
-  adbStep: {marginTop: 10},
-  adbStepHeader: {flexDirection: 'row', alignItems: 'center'},
-  adbStepTitle: {flex: 1, marginTop: 0},
-  copyCommand: {minHeight: 44, minWidth: 56, alignItems: 'center', justifyContent: 'center'},
-  commandBox: {borderRadius: 8},
-  commandText: {fontSize: 13, lineHeight: 22, padding: 12, fontFamily: 'monospace'},
   guideSettingsButton: {minHeight: 44, justifyContent: 'center', padding: 12, borderWidth: 1, borderRadius: 8, marginTop: 10},
   guideToggle: {minHeight: 48, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between'},
   container: {

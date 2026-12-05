@@ -1,3 +1,4 @@
+import re
 import threading
 
 from core.constants import *
@@ -12,6 +13,14 @@ elif PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
     from cli.info import CustomDialog
 elif PLATFORM == MACOS:
     import subprocess
+
+
+_CONTROL_CHARACTERS = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+
+
+def strip_control_characters(text: str) -> str:
+    """Remove C0 and C1 controls, so received text cannot drive the terminal."""
+    return _CONTROL_CHARACTERS.sub("", text)
 
 
 class NotificationManager:
@@ -72,7 +81,7 @@ class NotificationManager:
                         timeout=timeout,  # seconds
                     )
                 elif PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
-                    CustomDialog(f"{title} : {message}").mainloop()
+                    CustomDialog(strip_control_characters(f"{title} : {message}")).mainloop()
                 elif PLATFORM == MACOS:
                     subprocess.run(
                         [

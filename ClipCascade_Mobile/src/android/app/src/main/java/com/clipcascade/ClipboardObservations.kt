@@ -67,4 +67,18 @@ object ClipboardObservations {
         val isEcho = ownWrite != null && ownWrites.remove(ownWrite)
         return content?.let { Update(it, revision.toString(), isEcho) }
     }
+
+    /**
+     * Explicit capture (tile, notification action, in-app button). Unlike
+     * observe, it reports the current clipboard even when that item was
+     * already seen, because the user asked to share it now.
+     */
+    @Synchronized
+    fun capture(clip: ClipData?, resolver: ContentResolver): Update? {
+        if (clip == null) return null
+        observe(clip, resolver)?.let { return it }
+        val content = ClipboardContent.fromClipboard(clip, resolver) ?: return null
+        revision++
+        return Update(content, revision.toString(), false)
+    }
 }

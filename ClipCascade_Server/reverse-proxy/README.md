@@ -5,8 +5,17 @@ Local server/proxy connection checks have passed; public certificate issuance,
 an actual NPM installation, and real-device clipboard transfer still need
 deployment-specific validation.
 
+> **Upgrading a setup made with an earlier copy of these files?** The database
+> moved from `./cc_users` to the Docker volume `clipcascade_database`. Move it
+> first, as described in
+> [Upgrading from an earlier copy of these files](#upgrading-from-an-earlier-copy-of-these-files).
+> Started without it, the server creates a new, empty database: every login
+> fails and the accounts look lost, although the old data is still in
+> `./cc_users`.
+
 Choose **one** proxy below. Each bundled setup runs ClipCascade plus that proxy,
-keeps the database in `./cc_users`, and exposes only the proxy to the internet.
+keeps the database in the Docker volume `clipcascade_database`, and exposes only
+the proxy to the internet.
 Use an existing-proxy option if something already owns ports 80/443.
 
 The backend network allows outbound connections for server update checks.
@@ -39,20 +48,45 @@ The backend port is not published by the bundled proxy setups.
    aliases need a certificate you manage; use Nginx for that setup.
 4. Start **one** of the commands below. In every client, enter the final public URL,
    e.g. `https://clipboard.example.com`, not the backend URL or `/login`.
-5. Log in to the web interface as `admin` / `admin123` and change the password.
+5. Log in to the web interface as `admin` (or `CC_INITIAL_ADMIN_USERNAME`) with the
+   `CC_INITIAL_ADMIN_PASSWORD` you set in `.env`. This server has no default password
+   and refuses to start without one, without `CC_SERVER_DB_PASSWORD`, or with a
+   wildcard `CC_ALLOWED_ORIGINS`.
    Create user accounts there. Keep signup disabled unless you intend to offer it.
 
 Allow the server a few seconds to start; a temporary 502 immediately after
 `up -d` can mean it is still initializing. Use the log commands below if it persists.
 
-The examples use `sathvikrao/clipcascade:latest` by default. Keep clients compatible
-with the server when updating. To use a specific server version, set
-`CLIPCASCADE_IMAGE=sathvikrao/clipcascade:<version>` in `.env`.
+The examples use `sathvikrao/clipcascade:latest` by default. Clients must be
+built with protocol v2 support. To pin a server version, set
+`CLIPCASCADE_IMAGE=sathvikrao/clipcascade:<tag or digest>` in `.env`.
 
 **Existing installation:** back up the current database and keep the same database
-credentials. These files create a new installation unless you change the volume
-source `./cc_users` in `compose.yml` to your existing database directory. Do not
-run two servers against the same H2 files. Stop the old server before moving it.
+credentials. These files create a new installation in the `clipcascade_database`
+volume unless you bring your existing database into it. Do not run two servers
+against the same H2 files. Stop the old server before moving it.
+
+### Upgrading from an earlier copy of these files
+
+Earlier copies kept the database in a `./cc_users` directory next to
+`compose.yml`. The server now runs as uid 10001
+and the database lives in a named volume. Stop the stack, then either copy the
+directory into the volume (the same Compose project name, by default this
+directory's name, makes it the volume the stack uses):
+
+```sh
+docker compose -f compose.yml -f compose.nginx.yml down
+docker compose -f compose.yml -f compose.nginx.yml run --rm --no-deps --user 0 \
+  -v "$PWD/cc_users:/old:ro" --entrypoint sh clipcascade \
+  -c 'cp -a /old/. /database/ && chown -R 10001:10001 /database'
+```
+
+or keep the directory: change the volume line in `compose.yml` back to
+`./cc_users:/database` and give the directory to the server's user with
+`sudo chown -R 10001:10001 ./cc_users`. Without that the server cannot write the
+database and stops at startup. Use your own overlay file in place of
+`compose.nginx.yml`, and keep `./cc_users` until the new stack has started and
+you have logged in.
 
 ## Nginx
 
@@ -160,6 +194,42 @@ Both options already set `SERVER_FORWARD_HEADERS_STRATEGY=framework` on the
 scheme, and public port. Never trust client-supplied forwarded headers at the edge.
 If adding a CDN/tunnel in front, explicitly configure trust for that hop; the
 bundled Nginx template assumes it is the HTTPS edge.
+
+### Which proxy the server trusts
+
+The client address used for login lockouts comes only from `X-Forwarded-For` hops
+added by a proxy listed in `CC_TRUSTED_PROXY_CIDRS`. Anything inside that list can
+state any client address, and so choose whose failed logins it is counted with.
+Keep it to the proxy itself, as a `/32`; never a range that also contains clients.
+
+- **Bundled Nginx, Caddy or Traefik:** nothing to set. The proxy gets a fixed
+  address on the private backend network (`CC_PROXY_IP`, default `10.207.119.2`)
+  and the server trusts exactly that address. If Docker reports that the subnet
+  `10.207.119.0/28` overlaps another network, set `CC_BACKEND_SUBNET`,
+  `CC_PROXY_IP` and `CC_SERVER_IP` together in `.env`.
+- **Existing containerized proxy:** no proxy is trusted by default. Set
+  `CC_TRUSTED_PROXY_CIDRS` in `.env` to your proxy container's address on
+  `PROXY_NETWORK`, for example `172.20.0.5/32`
+  (`docker network inspect "$PROXY_NETWORK"` lists it). Give the proxy a fixed
+  address on that network, or the value goes stale when Docker assigns another.
+- **Proxy on the Docker host:** no proxy is trusted by default. On Linux the
+  proxy reaches the loopback-only port through the backend network's gateway,
+  so set `CC_TRUSTED_PROXY_CIDRS=10.207.119.1/32` (the first address of
+  `CC_BACKEND_SUBNET`). Every program on the host that can reach
+  `127.0.0.1:8080` arrives from that same address. Docker Desktop may use
+  another address; check it as described below.
+
+Until the right address is set, every client is counted as the proxy: lockouts
+still work, but one client's failed logins also lock out the others. To see the
+address your proxy connects from, log in once and read the last-login address in
+the admin page; while it shows the proxy's address rather than yours, the value
+is not right yet. Earlier copies of these files trusted `172.16.0.0/12`,
+`192.168.0.0/16` and `127.0.0.0/8` by default; remove that value from `.env` if
+you copied it.
+
+A proxy that writes the client address to another header needs
+`CC_FORWARDED_HEADER` as well, and must overwrite or append to that header on
+every request.
 
 ## Nginx Proxy Manager
 

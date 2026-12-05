@@ -1,3 +1,20 @@
+import {DOMParser} from 'react-native-html-parser';
+
+/** The hidden _csrf field of the server's login form, or '' when absent. */
+export function parseLoginCsrfToken(html) {
+  const doc = new DOMParser({
+    // A page that is not the login form is reported by the caller.
+    errorHandler: {warning() {}, error() {}, fatalError() {}},
+  }).parseFromString(html, 'text/html');
+  const inputs = doc.getElementsByTagName('input');
+  for (let i = 0; i < inputs.length; i++) {
+    if (inputs[i].getAttribute('name') === '_csrf') {
+      return inputs[i].getAttribute('value') || '';
+    }
+  }
+  return '';
+}
+
 // React Native's cookie jar handles both anonymous and rotated login cookies.
 // A reused session does not have to produce another Set-Cookie response header.
 export async function authenticateSession({
@@ -36,7 +53,11 @@ export async function authenticateSession({
   });
   const body = await response.text();
   if (body.toLowerCase().includes('bad credentials')) {
-    return { ok: false, message: 'Incorrect username or password.' };
+    return {
+      ok: false,
+      badCredentials: true,
+      message: 'Incorrect username or password.',
+    };
   }
   if (!response.ok) {
     return {

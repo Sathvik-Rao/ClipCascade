@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ClipCascade"
-version = "3.2.0"
+version = "3.5.0"
 description = "ClipCascade is a lightweight utility that automatically syncs the clipboard across devices, no key press required."
 authors = [{ name = "Sathvik Rao", email = "sathvik.poladi@gmail.com" }]
 license = { file = "LICENSE" }
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 keywords = [
     "clipboard",
     "sync",
@@ -23,8 +23,6 @@ classifiers = [
     "License :: OSI Approved :: GNU General Public License v3 (GPLv3)",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.8",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -41,12 +39,17 @@ dependencies = [
     "plyer==2.1.0",
     "pycryptodome==3.20.0",
     "pystray==0.19.5",
-    "Requests==2.32.3",
+    "Requests==2.34.2; python_version >= '3.10'",
+    "Requests==2.32.5; python_version < '3.10'",
     "websocket_client==1.8.0",
     "xxhash>=3.5.0,<5",
     "beautifulsoup4==4.12.3",
     "aiortc==1.10.0; python_version < '3.14'",
     "aiortc==1.14.0; python_version >= '3.14'",
+    # pyOpenSSL 26.5 propagates verify-callback errors that these aiortc releases
+    # expect to be swallowed: the DTLS handshake then never finishes and P2P data
+    # channels never open. Keep it below 26.5 until aiortc is raised to 1.17 or later.
+    "pyOpenSSL<26.5",
     "av>=16.0.0,<17; python_version >= '3.14'",
     # Platform-specific dependencies
     "pyfiglet==1.0.2; sys_platform == 'linux'",
@@ -77,7 +80,7 @@ packages = [
 
 [tool.black]
 line-length = 100
-target-version = ["py38", "py39", "py310", "py311", "py312"]
+target-version = ["py310", "py311", "py312"]
 include = "\\.pyi?$"
 
 [tool.isort]

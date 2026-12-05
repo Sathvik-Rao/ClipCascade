@@ -55,12 +55,17 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.bind.annotation.PutMapping;
 
 @Controller
 public class ClipCascadeController {
+    private static final int OUTBOUND_CONNECT_TIMEOUT_MS = 3000;
+    private static final int OUTBOUND_READ_TIMEOUT_MS = 5000;
+    static final String OWN_PASSWORD_VIA_ADMIN_ROUTE =
+            "Use /update-password to change your own password; it requires the current password";
 
     private final ClipCascadeProperties clipCascadeProperties;
     private final UserService userService;
@@ -355,19 +360,57 @@ public class ClipCascadeController {
                 "Forbidden");
     }
 
+    private RestTemplate restTemplateWithTimeouts() {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(OUTBOUND_CONNECT_TIMEOUT_MS);
+        requestFactory.setReadTimeout(OUTBOUND_READ_TIMEOUT_MS);
+        return new RestTemplate(requestFactory);
+    }
+
+    // Any signed-in user can ask for this and the dashboard does on every load,
+    // so one upstream fetch is shared for a while instead of one per request.
+    private static final long LATEST_VERSION_CACHE_MS = 60 * 60 * 1000L;
+    private final Object latestVersionLock = new Object();
+    private volatile Map<?, ?> latestVersionCache;
+    private volatile long latestVersionFetchedAt;
+    private static final long LATEST_VERSION_RETRY_MS = 5 * 60 * 1000L;
+    private volatile long latestVersionFailedAt;
+
     @GetMapping("/latest-server-version")
     public ResponseEntity<?> getLatestServerVersion() {
         return ResponseEntityUtil.executeWithResponse(() -> {
+            if (!clipCascadeProperties.isUpdateCheckEnabled()) {
+                return Collections.singletonMap("server", ServerConstants.APP_VERSION);
+            }
+            return cachedLatestVersion();
+        });
+    }
+
+    private Map<?, ?> cachedLatestVersion() {
+        Map<?, ?> cached = latestVersionCache;
+        if (cached != null && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+            return cached;
+        }
+        synchronized (latestVersionLock) {
+            if (latestVersionCache != null
+                    && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+                return latestVersionCache;
+            }
+            if (System.currentTimeMillis() - latestVersionFailedAt < LATEST_VERSION_RETRY_MS) {
+                throw new IllegalStateException("Latest version lookup failed recently");
+            }
             try {
-                RestTemplate restTemplate = new RestTemplate();
-                String versionJson = restTemplate.getForObject(
+                String versionJson = restTemplateWithTimeouts().getForObject(
                         ServerConstants.VERSION_URL, String.class);
-                ObjectMapper objectMapper = new ObjectMapper();
-                return objectMapper.readValue(versionJson, Map.class);
+                Map<?, ?> fetched = new ObjectMapper().readValue(versionJson, Map.class);
+                latestVersionCache = fetched;
+                latestVersionFetchedAt = System.currentTimeMillis();
+                return fetched;
             } catch (Exception e) {
+                latestVersionFailedAt = System.currentTimeMillis();
                 throw new RuntimeException(e);
             }
-        });
+        }
     }
 
     @GetMapping("/admin/websocket-stats")
@@ -653,9 +696,11 @@ public class ClipCascadeController {
             @RequestBody Map<String, String> payload) {
 
         return ResponseEntityUtil.buildResponse(
-                facadeUserService.updatePassword(
+                facadeUserService.updateOwnPassword(
                         userPrincipal.getUsername(),
-                        payload.get("newPassword"), sessionService) != null,
+                        payload.get("currentPassword"),
+                        payload.get("newPassword"),
+                        sessionService) != null,
                 "Password updated successfully",
                 "Invalid user or password");
     }
@@ -666,14 +711,26 @@ public class ClipCascadeController {
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
+        // This route takes no current password. Letting it target the caller
+        // would let a stolen admin session replace the admin password without
+        // knowing it, so the admin's own password changes only through
+        // /update-password, which verifies the current one.
+        String target = payload.get("username");
+        boolean ownAccount = target != null
+                && target.equalsIgnoreCase(userPrincipal.getUsername());
+
         return ResponseEntityUtil.conditionalExecuteOrError(
                 userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.buildResponse(
-                        facadeUserService.updatePassword(
-                                payload.get("username"),
-                                payload.get("newPassword"), sessionService) != null,
-                        "Password updated successfully",
-                        "Invalid user or password"),
+                () -> ResponseEntityUtil.conditionalExecuteOrError(
+                        !ownAccount,
+                        () -> ResponseEntityUtil.buildResponse(
+                                facadeUserService.updatePassword(
+                                        target,
+                                        payload.get("newPassword"),
+                                        sessionService) != null,
+                                "Password updated successfully",
+                                "Invalid user or password"),
+                        OWN_PASSWORD_VIA_ADMIN_ROUTE),
                 "Forbidden");
     }
 

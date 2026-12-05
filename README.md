@@ -139,24 +139,28 @@ To deploy the ClipCascade server on any operating system that supports Java 21 o
 
     Obtain the latest release of `ClipCascade-Server-JRE_21.jar` from the [release page](https://github.com/Sathvik-Rao/ClipCascade/releases).
 
-2. **Configure Environment Variables (Optional)**  
+2. **Configure Required Environment Variables**
 
-    The ClipCascade server supports various environment variables for customization. None of these variables are mandatory, but they can be configured as needed.  
+    A fresh server requires explicit secrets before first startup. Generate strong values and keep them outside source control.
 
     For a comprehensive list of available environment variables, refer to the [Advanced Details](https://github.com/Sathvik-Rao/ClipCascade?tab=readme-ov-file#%EF%B8%8F-advanced-details) section.
 
     | Variable                     | Description                                                                                          | Default Value     | Example                           |
     |------------------------------|------------------------------------------------------------------------------------------------------|-------------------|-----------------------------------|
     | `CC_MAX_MESSAGE_SIZE_IN_MiB` | Defines the maximum allowed message size in MiB. Ignored if `CC_P2P_ENABLED` is set to `true`.       | `1`               | `3`                               |
-    | `CC_ALLOWED_ORIGINS`         | Specifies the allowed WebSocket origin (not general HTTP CORS).                                     | `*`               | `https://clipcascade.example.com` |
+    | `CC_ALLOWED_ORIGINS`         | Specifies the allowed WebSocket origin (not general HTTP CORS). `*` is refused at startup.          | `http://localhost:8080` | `https://clipcascade.example.com` |
     | `CC_P2P_ENABLED`             | Enables or disables peer-to-peer mode. When enabled, `CC_MAX_MESSAGE_SIZE_IN_MiB` is ignored.        | `false`           | `true`                            |
     | `CC_SIGNUP_ENABLED`          | Allows or restricts user self-registration.                                                          | `false`           | `false`                           |
     | `CC_PORT`                    | Specifies the port on which the server listens for incoming connections.                             | `8080`            | `1234`                            |
+    | `CC_INITIAL_ADMIN_PASSWORD`  | Initial admin password used only when the user database is empty.                                    | required          | generated secret                  |
+    | `CC_SERVER_DB_PASSWORD`      | H2 file database password: `<file password> <user password>`.                                        | required          | generated pair                    |
    
 3. **Start the Server**  
     Run the following command in the terminal to launch the ClipCascade server:
 
     ```bash
+    CC_INITIAL_ADMIN_PASSWORD="replace-with-strong-password" \
+    CC_SERVER_DB_PASSWORD="<file password> <user password>" \
     java -jar ClipCascade-Server-JRE_21.jar
     ```
    
@@ -167,11 +171,11 @@ To deploy the ClipCascade server on any operating system that supports Java 21 o
     http://localhost:8080
     ```
 
-    - **Default Credentials:**  
-      - **Username:** `admin`  
-      - **Password:** `admin123`  
+    - **Initial Admin Credentials:**
+      - **Username:** `admin` by default, configurable with `CC_INITIAL_ADMIN_USERNAME`
+      - **Password:** set `CC_INITIAL_ADMIN_PASSWORD` before first startup
 
-> **Important:** It is strongly recommended to change the default credentials immediately after the initial login.
+> **Important:** A new server will refuse to start until `CC_INITIAL_ADMIN_PASSWORD` is set. Change the initial admin password immediately after the first login.
 
 For guidance on setting up a **reverse proxy**, refer to the [Reverse Proxy Setup](https://github.com/Sathvik-Rao/ClipCascade?tab=readme-ov-file#-reverse-proxy-setup) section.
 
@@ -183,10 +187,18 @@ For guidance on setting up a **reverse proxy**, refer to the [Reverse Proxy Setu
 
 #### Quick Installation (Single Command)
 
-For users who prefer a one-liner, you can deploy ClipCascade instantly using:
+For users who prefer a one-liner, set the required secrets first:
 
-```yaml
-docker run -d --name clipcascade -p 8080:8080 -e CC_MAX_MESSAGE_SIZE_IN_MiB=1 -v ./cc_users:/database sathvikrao/clipcascade
+```bash
+docker volume create clipcascade_database
+docker run -d --name clipcascade \
+  -p 8080:8080 \
+  -e CC_MAX_MESSAGE_SIZE_IN_MiB=1 \
+  -e CC_ALLOWED_ORIGINS=http://localhost:8080 \
+  -e CC_INITIAL_ADMIN_PASSWORD="replace-with-strong-password" \
+  -e CC_SERVER_DB_PASSWORD="<file password> <user password>" \
+  -v clipcascade_database:/database \
+  your-registry/clipcascade:3.2.0
 ```
 
 #### Detailed Installation Steps
@@ -200,17 +212,23 @@ To host ClipCascade on your server using Docker, follow these steps:
     ```yaml
     services:
       clipcascade:
-        image: sathvikrao/clipcascade:latest
+        image: your-registry/clipcascade:3.2.0
         ports:
           - "8080:8080"  # Expose the ClipCascade server on port 8080
         restart: always  # Automatically restart the container if it stops
         volumes:
-          - ./cc_users:/database  # Persistent storage for user data
+          - clipcascade_database:/database  # Persistent storage for user data
+          - clipcascade_logs:/logs
         environment:
           - CC_MAX_MESSAGE_SIZE_IN_MiB=1   # Maximum message size in MiB (ignored if P2P mode is enabled)
           - CC_P2P_ENABLED=false  # Enables or disables peer-to-peer(P2P) mode
-          # - CC_ALLOWED_ORIGINS=https://clipcascade.example.com  # Restricts the WebSocket origin
+          - CC_ALLOWED_ORIGINS=https://clipcascade.example.com  # Defines allowed WebSocket origins for security
+          - CC_INITIAL_ADMIN_PASSWORD=change-this-before-first-start
+          - CC_SERVER_DB_PASSWORD="<file password> <user password>"
           # - CC_SIGNUP_ENABLED=false  # Enables or disables user self-registration
+    volumes:
+      clipcascade_database:
+      clipcascade_logs:
    ```
     
    For HTTPS with Nginx, Traefik, Caddy, or Nginx Proxy Manager, use the [reverse-proxy setups](ClipCascade_Server/reverse-proxy/README.md).
@@ -232,12 +250,14 @@ To host ClipCascade on your server using Docker, follow these steps:
     http://localhost:8080
     ```
 
-    - **Default Credentials:**  
-      - **Username:** `admin`  
-      - **Password:** `admin123`  
+    Use HTTPS/WSS before connecting mobile release clients or exposing the server beyond loopback.
+
+      - **Initial Admin Credentials:**
+      - **Username:** `admin` by default, configurable with `CC_INITIAL_ADMIN_USERNAME`
+      - **Password:** set `CC_INITIAL_ADMIN_PASSWORD` before first startup
 
 
-> **Important:** It is strongly recommended to change the default credentials immediately after the initial login.
+> **Important:** A new server will refuse to start until `CC_INITIAL_ADMIN_PASSWORD` is set. Change the initial admin password immediately after the first login.
 
 For guidance on setting up a **reverse proxy**, refer to the [Reverse Proxy Setup](https://github.com/Sathvik-Rao/ClipCascade?tab=readme-ov-file#-reverse-proxy-setup) section.
 
@@ -376,7 +396,6 @@ To install the ClipCascade mobile application on your Android device, follow the
 
 ClipCascade supports automatic clipboard monitoring for both rooted and non-rooted devices. To activate this feature, execute the following ADB commands.
 
-> These permissions can also be granted using [Shizuku](https://shizuku.rikka.app/guide/setup/) through **Grant permissions using Shizuku** in the app's Android setup guide.
 
 ##### Install ADB
 
@@ -384,7 +403,9 @@ Before proceeding, make sure ADB is installed on your system. Follow the instruc
 
 ##### ADB Commands
 
-1. **Grant the `READ_LOGS` permission:**
+1. **(Deprecated / removed)** Historical `READ_LOGS` grant — **no longer used** by current builds. Prefer Share / tile / notification capture. Legacy command only for old APKs:
+
+   ~~Grant the `READ_LOGS` permission:~~
    ```bash
    adb -d shell pm grant com.clipcascade android.permission.READ_LOGS
    ```
@@ -644,11 +665,11 @@ cd /path/to/clipcascade/src/ && sudo python3 main.py
 ### 🗄️ Server Configuration
 
 #### Important Security Notice:
-**Change the default admin credentials immediately after logging in** to prevent unauthorized access.  
+**Set a strong initial admin password before first startup, then change it immediately after logging in** to prevent unauthorized access.
 
-#### Default Admin Credentials:  
-- **Username:** `admin`  
-- **Password:** `admin123`  
+#### Initial Admin Credentials:
+- **Username:** `admin` by default, configurable with `CC_INITIAL_ADMIN_USERNAME`
+- **Password:** set `CC_INITIAL_ADMIN_PASSWORD` before first startup
 
 #### Health Check Endpoint  
 - **Purpose:** Verifies if the server is running and operational.  
@@ -744,10 +765,10 @@ You can use a public STUN server or host your own.
 Specifies the exact origin permitted to access the WebSocket server. This is a WebSocket origin check, not general HTTP CORS configuration.
 <br><br>
 <strong>Security Note:</strong><br>
-- Leaving this unset allows all origins (not recommended for security-sensitive deployments).<br>
-- To restrict access, specify the public origin (e.g., <code>https://clipcascade.example.com</code>); include a nonstandard port, such as <code>:8743</code>.
+- Set this to the exact origin that serves the web app (for example, <code>https://clipcascade.example.com</code>); include a nonstandard port, such as <code>:8743</code>.<br>
+- <code>*</code> is refused at startup.
 </td>
-<td>*</td>
+<td>http://localhost:8080</td>
 </tr>
 
 <!-- 6 -->
@@ -763,6 +784,26 @@ Determines whether new users can sign up.
 
 <!-- 7 -->
 <tr>
+<td>CC_INITIAL_ADMIN_USERNAME</td>
+<td>
+Sets the initial administrator username used only when the user database is empty.
+</td>
+<td>admin</td>
+</tr>
+
+<!-- 8 -->
+<tr>
+<td>CC_INITIAL_ADMIN_PASSWORD</td>
+<td>
+Sets the initial administrator password used only when the user database is empty.
+<br><br>
+<strong>Required:</strong> A new server refuses to start until this value is set.
+</td>
+<td>(required)</td>
+</tr>
+
+<!-- 9 -->
+<tr>
 <td>CC_MAX_USER_ACCOUNTS</td>
 <td>
 Defines the maximum number of user accounts allowed on the server.
@@ -772,7 +813,7 @@ Defines the maximum number of user accounts allowed on the server.
 <td>-1</td>
 </tr>
 
-<!-- 8 -->
+<!-- 10 -->
 <tr>
 <td>CC_ACCOUNT_PURGE_TIMEOUT_SECONDS</td>
 <td>
@@ -784,7 +825,7 @@ Specifies the duration (in seconds) after which inactive accounts are deleted.
 <td>-1</td>
 </tr>
 
-<!-- 9 -->
+<!-- 11 -->
 <tr>
 <td>CC_PORT</td>
 <td>
@@ -795,17 +836,19 @@ Defines the internal port where the ClipCascade server listens for connections.
 <td>8080</td>
 </tr>
 
-<!-- 10 -->
+<!-- 12 -->
 <tr>
 <td>CC_SESSION_TIMEOUT</td>
 <td>
 Specifies the duration before user sessions expire, using minute-based formatting (<code>[number]m</code>).
 <br><br>
-<strong>Default:</strong> <code>525960m</code> (~1 year).
+<strong>Default:</strong> <code>1440m</code> (1 day).
 <br><br>
-Sessions are lost on server restart unless <code>CC_SESSION_PERSISTENCE_ENABLED</code> is enabled.
+A session that has not logged in yet expires after about 30 minutes; the timeout applies from login. An open WebSocket keeps its session from expiring while idle, and closes when the session ends.
+<br><br>
+Sessions are lost on server restart unless <code>CC_SESSION_PERSISTENCE_ENABLED</code> is enabled; clients with a saved login then log in again by themselves.
 </td>
-<td>525960m</td>
+<td>1440m</td>
 </tr>
 
 <!-- 11 -->
@@ -907,10 +950,10 @@ Specifies the username for the database connection.
 Defines the password used for encrypting the user database.
 <br><br>
 <strong>Note:</strong><br>
-- (H2) Change the default password to secure values in the format <code>&lt;file password&gt; &lt;user password&gt;</code> before the first server start, especially when <code>CC_SESSION_PERSISTENCE_ENABLED</code> is enabled, since login sessions are stored in the database.<br>
+- (H2) Required, in the format <code>&lt;file password&gt; &lt;user password&gt;</code>, with two strong values. The server refuses to start without it, in another format, or with the placeholder from the example files. It also refuses the public default that earlier versions shipped, for a new database; that value is accepted only to open an existing database from an earlier version during migration (see <a href="docs/MIGRATE_EXISTING_DOCKER.md">docs/MIGRATE_EXISTING_DOCKER.md</a>), and should be rotated afterwards.<br>
 - Keep the same value across restarts, upgrades, and migrations when reusing the database. Changing this variable alone does not update the existing database's password.
 </td>
-<td>QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky</td>
+<td><em>(none — required)</em></td>
 </tr>
 
 <!-- 21 -->
@@ -1058,7 +1101,7 @@ Defines the STOMP broker password for external message handling.
   <td>
     Maximum number of WebSocket connections allowed per user.
     <br><br>
-    <strong>Supported Mode:</strong> Only applies when <code>CC_P2P_ENABLED</code> is <code>true</code>.
+    <strong>Supported Mode:</strong> P2P and P2S. In P2S mode a connection over the limit is refused at STOMP CONNECT, and each connection may hold one clipboard subscription.
     <br><br>
     <strong>Note:</strong><br>
     - This value limits how many simultaneous WebSocket connections a single user can have.<br>
@@ -1073,7 +1116,7 @@ Defines the STOMP broker password for external message handling.
   <td>
     Keeps login sessions across server restarts in the existing H2 or PostgreSQL database. Requires persistent database storage (the <code>/database</code> volume for Docker's default H2 setup).
     <br><br>
-    Sessions still follow <code>CC_SESSION_TIMEOUT</code>. Starting the server with persistence disabled deletes previously saved sessions.
+    Sessions still follow <code>CC_SESSION_TIMEOUT</code>; expired ones are removed every minute. Starting the server with persistence disabled deletes previously saved sessions.
   </td>
   <td>false</td>
 </tr>
@@ -1084,7 +1127,7 @@ Defines the STOMP broker password for external message handling.
   <td>
     Limits P2P signaling messages per WebSocket session per second. Short bursts up to the limit are allowed; excess messages are dropped. Applies only in P2P mode. Values of <code>0</code> or less disable the limiter.
   </td>
-  <td>-1</td>
+  <td>50</td>
 </tr>
 
 <!-- 37 -->
@@ -1105,7 +1148,7 @@ Defines the STOMP broker password for external message handling.
 - Logs (`clipcascade_log.log`) are stored in the installation directory on Windows and Linux, and in `<current user>/Library/Application Support/ClipCascade/` on macOS. These logs allow you to review application activity and are automatically reset each time the application is reopened, preventing indefinite growth.
 - The `DATA` file stores settings and user details, enabling the app to retain this information across both restarts and updates.
 - On Linux and macOS, ClipCascade holds an operating-system lock on `ClipCascade.lock` to allow only one instance at a time. The file remains after exit; the lock is released when the process exits, including after a crash.
-- Desktop and Android check for updates at startup and once a day while running, retrying failed checks after an hour. Update status remains visible in the tray/menu or Android home screen. Alerts appear once per new version each app session; Android uses a popup while the app is active or a notification in the background.
+- While update notifications are on (the default), desktop and Android check for updates at startup and once a day while running, retrying failed checks after an hour, by fetching the project's `version.json` from GitHub. Update status is visible in the tray/menu or Android home screen. Alerts appear once per new version each app session; Android uses a popup while the app is active or a notification in the background. Nothing else is fetched at startup; the Donate / Support entry fetches its link only when clicked. See [Known network egress](SECURITY_SELF_HOST.md#known-network-egress).
 
    <table>
     <tr>
@@ -1129,20 +1172,20 @@ Connection status notifications appear on the main login screen, outside advance
 Device preferences save as you change them, without requiring a successful login: notification settings, local clipboard size limit, send/receive clipboard, image/file sharing, password-storage preference, the default download folder on desktop and Android, and Android startup/periodic checks. Server address, credentials, encryption settings, and custom CA configuration are saved after successful login.
 
 - **Local clipboard size limit**: If the app crashes or stops unexpectedly, it may be due to receiving clipboard content exceeding the platform's maximum size limit. Set a local limit to test a suitable threshold for your device; it applies to incoming and outgoing clipboard content alongside server and platform limits. The local limit measures the original content size, excluding encoding and encryption overhead. On the desktop login window and Android, choose **Bytes**, **KiB**, **MiB**, or **GiB**. Decimal values such as `1.5 MiB` are supported and rounded to the nearest byte; 1 KiB = 1024 bytes. Leave the value blank or select **No local limit** to remove the local limit. The Linux CLI accepts an integer byte count, or a blank value for no local limit. The server's `CC_MAX_MESSAGE_SIZE_IN_BYTES` setting can also set a limit below 1 MiB.
-- **Store Password Locally (not recommended)**: Enable this option if you frequently encounter session logouts. While the app stores session cookies for an extended period, a server restart may prompt a re-login unless the server enables session persistence. If re-entering the password becomes tedious, you can use this option to store your password locally for convenience. Disabling this option immediately clears the saved password.
+- **Store Password Locally (not recommended)**: Stores the password itself on the device. It is rarely needed: when the server ends a session, for example after a restart without session persistence, the app logs in again by itself with its saved login, waiting about 5 s, 15 s and 60 s, then every 5 minutes, and asks you to sign in only if the server refuses that login. Disabling this option immediately clears the saved password.
    > Note: This option will only work if encryption is disabled, as encryption requires the raw password to generate a password hash.
 - **Send Clipboard**: Share clipboard changes from this device. Enabled by default. Disable it to stop sending while still receiving updates if **Receive Clipboard** is enabled.
 - **Receive Clipboard**: Apply clipboard updates from other devices. Enabled by default. Disable it to stop receiving while still sharing local changes if **Send Clipboard** is enabled. Both options are available on desktop and Android; enable both for two-way sync or disable both to pause clipboard syncing on this device.
 - **Enable Image Sharing and Enable File Sharing**: Enabling these options allows the app to send images or files when **Send Clipboard** is enabled. These options do not block incoming images or files; incoming content is controlled by **Receive Clipboard**.
 - **Enable encryption (recommended)**: Enabling this option activates end-to-end encryption for clipboard data. This ensures that all clipboard content is encrypted before leaving your device. Refer to the section below on E2E encryption for detailed instructions on how it works and how to configure the encryption salt and key derivation iterations.
 
-- **Custom CA certificate bundle**: Use a PEM/CRT certificate bundle when your server uses a private/internal CA (for example, corporate PKI). Leave it empty to use default public CA/OS trust. The bundle affects HTTPS/WSS verification only; HTTP/WS connections are still allowed, and TLS certificate and hostname verification remain enabled.
+- **Custom CA certificate bundle**: Use a PEM/CRT certificate bundle when your server uses a private/internal CA (for example, corporate PKI). Leave it empty to use default public CA/OS trust. The bundle affects HTTPS/WSS verification only; cleartext HTTP/WS is still limited to the hosts in the [cleartext allow-list](SECURITY_SELF_HOST.md#cleartext-http-allow-list), and TLS certificate and hostname verification remain enabled.
 
   **Desktop:** Enter the path to a PEM file containing your root CA or certificate chain, or use **Browse…** to select it. The picker offers PEM/CRT filters and an **All files** option; the bundle must contain PEM-encoded certificates. Cancelling keeps the current path unchanged. Use the **trash button** to remove the path and log in to use default certificate verification.
 
   **Android:** Tap **Import** to select a certificate bundle (up to 1 MiB). The app saves a copy after successful login and restores it for background connections. Imported certificates are trusted alongside system CAs only for the configured server hostname; other hostnames use system trust. Tap **Replace** to import another bundle, or **Remove** and log in to return to system trust only.
 
-- **Notify when an update is available**: Enabled by default on desktop and Android. Disable it to stop update alerts; update checks and the visible update status remain available.
+- **Notify when an update is available**: Enabled by default on desktop and Android. Disable it to stop update checks altogether: while it is off the app does not contact GitHub for version information, so no new update status appears.
 - **Notify when downloads finish**: Enabled by default on desktop and Android, under advanced notification settings. Disable it to hide successful-download notifications. Saving progress, visible download results, and failure feedback remain available. Desktop does not show a separate download-start notification. Changes save immediately.
 - **Show connection status notifications**: Receive alerts when the WebSocket connection is lost or restored. Available on desktop and Android; enabled by default on desktop and disabled by default on Android. This setting is on the main login screen, outside advanced settings.
 
@@ -1154,16 +1197,15 @@ Device preferences save as you change them, without requiring a successful login
 
 #### Desktop (Specific):
 
-- **Use OS credential storage**: Disabled by default. Enable it under **Show advanced settings → Security** to save login credentials in Windows Credential Manager, macOS Keychain, or a Linux Secret Service keyring instead of the local `DATA` file. When disabled, credentials use the existing `DATA` format without OS credential-store protection. The preference saves immediately, but the storage change takes effect only after successful manual login. Closing the login form or a failed login/save preserves the existing saved credentials. This option is independent of **Store Password Locally**.
+- **Credential storage**: ClipCascade always keeps the password hash, session cookies and encryption key in the OS credential store (Windows Credential Manager, macOS Keychain, or a Linux Secret Service keyring); there is no option to store them in the local `DATA` file, and a plaintext keyring backend (for example one chosen through `PYTHON_KEYRING_BACKEND`) is refused. Credentials that earlier 3.5.x versions saved in the keyring are migrated on first start. If the store refuses a secret, the app keeps the value it already had on disk rather than writing a new plaintext one.
    > Note: On Linux, starting before OS login may leave the credential service unavailable, and a locked keyring may require an unlock popup after login. On macOS, an updated app may ask you to allow Keychain access again.
 
-  If saved login data cannot be accessed at startup, choose **Retry** to try again, **Sign in** to log in manually, or **Exit** to close the app. Retrying OS credential storage may show an unlock or permission prompt.
 
 - **Notify when clipboard content is received**: Disabled by default. Enable it in advanced settings to show notifications for content received from another device, including a text preview, image dimensions, or file names with a file icon. Previews may be visible on your lock screen. This setting is independent of connection status and update notifications.
 
 #### Android (Specific):
 
-- **Start on device restart (disable if the READ_LOGS permission is granted via ADB)**: Enable this option to allow the app to automatically start on system reboot. By default, this option is disabled. If you are using the [ADB](https://github.com/Sathvik-Rao/ClipCascade?tab=readme-ov-file#adb-commands) workaround, keep this option disabled to avoid issues with the READ_LOGS permission [popup](https://github.com/Sathvik-Rao/ClipCascade?tab=readme-ov-file#adb-commands) being dismissed, which prevents clipboard monitoring in the background.
+- **Start on device restart**: Enable this option to allow the app to automatically start on system reboot. By default, this option is disabled. Capture runs through the Share sheet, the Quick Settings tile, the notification action or the in-app button; there is no `READ_LOGS`, ADB or Shizuku path.
 
 - **Enable Periodic Checks**: Enabling this option performs periodic checks to ensure clipboard monitoring and the foreground service are running. It verifies the service status when monitoring starts and then checks every 15 minutes in the background. If the service is not running, a notification is displayed. Clicking the notification will restart the service.
 
@@ -1173,11 +1215,21 @@ Device preferences save as you change them, without requiring a successful login
 
 ### 🔒 End-to-End Encryption Configuration for Clipboard Data
 
-When encryption is enabled, clipboard data is encrypted directly on the client devices, ensuring true end-to-end encryption. The server does not store the encryption key, offering maximum security for your data.
+When encryption is enabled, clipboard data is encrypted directly on the client devices with AES-256-GCM. The server never receives the encryption key.
+
+> **The key is only as strong as your password, and the server sees a fast hash of it.** At
+> login the client sends the server an unsalted SHA3-512 hash of your password, and the key is
+> derived from that same password (PBKDF2-SHA256, 664,937 rounds by default, salted with your
+> username, the password and the optional encryption salt). Whoever runs or compromises the
+> server, or can read the login request, can therefore test password guesses offline at SHA3
+> speed, skipping the PBKDF2 cost, and a guessed password decrypts everything they recorded.
+> There is no forward secrecy. Run your own server and use a long random password (five or more
+> random words, or 20 or more random characters). Details:
+> [`SECURITY_SELF_HOST.md`](SECURITY_SELF_HOST.md#what-the-server-learns-from-your-password).
 
 Enabling the encryption option is all that's needed to activate encryption by default. However, advanced users have the option to further customize the encryption process by adjusting the following parameters:
 
-- **Encryption salt**: An optional string used as an additional input in the hashing process. For example, you could use a unique string like `"myCustomSalt123"` to enhance encryption security.
+- **Encryption salt**: An optional string used as an additional input in the hashing process. It is never sent to the server, so a long random salt (not a guessable word like `"myCustomSalt123"`), set identically on every device, keeps the key out of reach of a server that recovers your password.
   
 - **Key derivation iterations**: An integer that specifies the number of hashing iterations. Increasing the number of iterations strengthens encryption by making it more computationally demanding. You can increase the default value of 664,937 to a higher number, such as 1,000,000, to boost security.
 

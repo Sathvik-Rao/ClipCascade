@@ -16,6 +16,7 @@ from cli.info import CustomDialog
 from core.config import Config
 from core.constants import *
 from clipboard.file_utils import save_download_file
+from utils.link_policy import open_donate_link
 
 
 if PLATFORM != WINDOWS:
@@ -30,7 +31,7 @@ class TaskbarPanel:
         on_logoff_callback: callable = None,
         new_version_available: list = None,
         github_url: str = GITHUB_URL,
-        donation_url: str = None,
+        donation_url: callable = None,
         ws_interface=None,  # type= interfaces.ws_interface.WSInterface
         config: Config = None,
     ):
@@ -307,7 +308,13 @@ class TaskbarPanel:
         self.update_menu()
 
     def _open_homepage(self):
-        TaskbarPanel.open_webbrowser(self.config.data["server_url"])
+        try:
+            # Opened in the browser, so it gets the same check as a request.
+            url = Config.normalize_server_url(self.config.data["server_url"])
+        except ValueError as error:
+            CustomDialog(f"The saved server URL is not valid: {error}", msg_type="error").mainloop()
+            return
+        TaskbarPanel.open_webbrowser(url)
 
     def _open_github(self):
         TaskbarPanel.open_webbrowser(self.github_url)
@@ -317,7 +324,12 @@ class TaskbarPanel:
 
     def _open_donate(self):
         if self.donation_url is not None:
-            TaskbarPanel.open_webbrowser(self.donation_url)
+            # The link is fetched now, on request.
+            open_donate_link(
+                self.donation_url,
+                TaskbarPanel.open_webbrowser,
+                lambda message: CustomDialog(message, msg_type="error").mainloop(),
+            )
 
     def open_location(self, path):
         if PLATFORM == WINDOWS:
@@ -396,7 +408,13 @@ class TaskbarPanel:
             CustomDialog(
                 f"Saving files to: {target_directory}", msg_type="info"
             ).mainloop()
-            # Save each file to the chosen directory
+            # Hard byte cap, checked before anything is written.
+            size_limit = self._download_size_limit()
+            total_size = sum(file_obj.getbuffer().nbytes for file_obj in files.values())
+            if total_size > size_limit:
+                raise ValueError(
+                    f"Download aborted: total size exceeds limit of {size_limit} bytes"
+                )
             for filename, file_obj in files.items():
                 file_path = save_download_file(
                     target_directory, filename, file_obj.getvalue(), files.keys()
@@ -413,6 +431,15 @@ class TaskbarPanel:
                 msg,
                 msg_type="error",
             ).mainloop()
+
+    def _download_size_limit(self) -> int:
+        local_limit = self.config.data.get("max_clipboard_size_local_limit_bytes")
+        server_limit = self.config.data.get("maxsize")
+        if local_limit is not None and local_limit > 0:
+            return int(local_limit)
+        if server_limit is not None and server_limit > 0:
+            return int(server_limit)
+        return MAX_SIZE
 
     def _on_logoff(self):
         try:

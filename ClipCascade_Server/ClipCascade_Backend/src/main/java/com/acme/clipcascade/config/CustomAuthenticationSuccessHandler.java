@@ -17,13 +17,16 @@ public class CustomAuthenticationSuccessHandler implements AuthenticationSuccess
 
     private final BruteForceProtectionService bruteForceProtectionService;
     private final FacadeUserService facadeUserService;
+    private final SessionLifetime sessionLifetime;
 
     public CustomAuthenticationSuccessHandler(
             BruteForceProtectionService bruteForceProtectionService,
-            FacadeUserService facadeUserService) {
+            FacadeUserService facadeUserService,
+            SessionLifetime sessionLifetime) {
 
         this.bruteForceProtectionService = bruteForceProtectionService;
         this.facadeUserService = facadeUserService;
+        this.sessionLifetime = sessionLifetime;
     }
 
     @Override
@@ -31,6 +34,11 @@ public class CustomAuthenticationSuccessHandler implements AuthenticationSuccess
             HttpServletRequest request,
             HttpServletResponse response,
             Authentication authentication) throws IOException {
+
+        // The session began with the short idle timeout of a visitor that has
+        // not logged in. Done first, so that a failure in the bookkeeping below
+        // cannot leave a logged-in session on that short timeout.
+        sessionLifetime.onLogin(request.getSession());
 
         // Remove current user ip from the brute force tracker
         IpAttemptDetails ipDetails = bruteForceProtectionService.removeIpDetails(authentication.getName());

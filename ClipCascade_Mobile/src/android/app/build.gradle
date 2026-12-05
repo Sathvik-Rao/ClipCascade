@@ -73,7 +73,6 @@ def enableProguardInReleaseBuilds = false
 def jscFlavor = 'io.github.react-native-community:jsc-android:2026004.+'
 
 android {
-    buildFeatures { aidl true }
     ndkVersion rootProject.ext.ndkVersion
     buildToolsVersion rootProject.ext.buildToolsVersion
     compileSdk rootProject.ext.compileSdkVersion
@@ -107,9 +106,15 @@ android {
             signingConfig signingConfigs.debug
         }
         release {
-            // Caution! In production, you need to generate your own keystore file.
-            // see https://reactnative.dev/docs/signed-apk-android.
-            signingConfig signingConfigs.release
+            // Signed with the upload key (MYAPP_UPLOAD_*, see docs/SIGNING.md).
+            // A build without that key, such as a fork's CI, may sign with the
+            // debug key instead: -PsignReleaseWithDebugKey=true. That is still a
+            // release build, with the JavaScript bundled and not debuggable; a
+            // debug build needs a Metro server and lets anyone with USB access
+            // read the app's private files.
+            signingConfig findProperty('signReleaseWithDebugKey') == 'true'
+                    ? signingConfigs.debug
+                    : signingConfigs.release
             minifyEnabled enableProguardInReleaseBuilds
             proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
             // debuggable true  // for debugging release builds only
@@ -118,8 +123,6 @@ android {
 }
 
 dependencies {
-    implementation "dev.rikka.shizuku:api:13.1.5"
-    implementation "dev.rikka.shizuku:provider:13.1.5"
     // debugImplementation "com.squareup.leakcanary:leakcanary-android:2.12"
     // releaseImplementation "com.squareup.leakcanary:leakcanary-android:2.12" // for debugging release builds only
 

@@ -1,34 +1,36 @@
 # # 🌐 GitHub Repository: https://github.com/Sathvik-Rao/ClipCascade
 # # 🐳 Docker Compose configuration for deploying ClipCascade Server.
-# # ⚠️ IMPORTANT: Update the default admin credentials after the first login.
-# # 🔑 Default admin credentials:
-# #       Username: admin
-# #       Password: admin123
+# # ⚠️ IMPORTANT: Set CC_INITIAL_ADMIN_PASSWORD before first startup.
+# # 🔑 Initial admin username defaults to admin.
 # # Health check endpoint is available at http://localhost:8080/health
 
 services:
   clipcascade:
-    image: sathvikrao/clipcascade:3.5.0
+    image: ${CLIPCASCADE_IMAGE:?Set a pinned ClipCascade image tag or digest}
     # # 🚀 If you want to always use the latest version of ClipCascade Server, uncomment the line below and comment out the line above.
-    # # Note: If using 'latest', make sure all client devices are updated regularly to maintain compatibility.
-    # image: sathvikrao/clipcascade:latest
+    # # Use a pinned tag or digest. Avoid 'latest' in production.
 
     # # 🏷️ Assign a name to the container
     container_name: clipcascade
 
-    # # 🌐 Map port 8080 on the host to port 8080 inside the container.
+    # # 🌐 Map port 8080 to port 8080 inside the container, on ONE host address.
+    # # Defaults to loopback. Set CC_BIND_ADDRESS to expose it further:
+    # #   - a Tailscale IP (tailscale ip -4) to serve only the tailnet
+    # #   - a LAN IP to serve only that LAN
+    # #   - 0.0.0.0 to publish on every interface (only behind a firewall/proxy)
+    # # This must be set here rather than in an overlay file: Compose merges
+    # # `ports` lists by appending, so an overlay adds a second binding instead
+    # # of replacing this one, leaving the original exposed.
     ports:
-      - 8080:8080
+      - "${CC_BIND_ADDRESS:-127.0.0.1}:8080:8080"
 
     # # 🔄 Automatically restart the container if it stops unexpectedly.
     restart: always
 
     volumes:
-      # # 📂 Bind mount the database folder for portability
-      # # This maps the './cc_users' folder on the host machine to '/database' inside the container.
-      - ./cc_users:/database
-      # # This maps the './logs' folder on the host machine to '/logs' inside the container.
-      # - ./logs:/logs
+      # # 📂 Named volumes avoid host permission problems with the non-root container user.
+      - clipcascade_database:/database
+      - clipcascade_logs:/logs
 
     environment:
       # # ⚙️ Sets the maximum message size (in MiB) that the server can handle.
@@ -39,6 +41,8 @@ services:
       # # Note: Individual clients can have their own limits, configurable via the "Extra Config" on the login page.
       # # Default: 1 (adjust as needed for your use case)
       - CC_MAX_MESSAGE_SIZE_IN_MiB=1
+      # # Required on first boot. Use a strong one-time admin password, then change it after login.
+      - CC_INITIAL_ADMIN_PASSWORD=${CC_INITIAL_ADMIN_PASSWORD:?Set a strong initial admin password}
       # #
       # # ⚙️ Sets the maximum message size (in bytes) that the server can handle.
       # # If set and greater than zero, it overwrites the 'CC_MAX_MESSAGE_SIZE_IN_MiB' value.
@@ -59,8 +63,20 @@ services:
 
       # # ⚙️ Specifies which domains are allowed to connect to the WebSocket (origin check).
       # # Replace the URL with your ClipCascade server's domain.
-      # # If not set, all origins are allowed by default, which may be less secure.
-      # - CC_ALLOWED_ORIGINS=https://clipcascade.example.com
+      # # Default: http://localhost:8080
+      - CC_ALLOWED_ORIGINS=${CC_ALLOWED_ORIGINS:-http://localhost:8080}
+
+      # # ⚙️ Reverse proxy only: the address of your proxy, as a comma-separated list of
+      # # addresses or CIDRs. Only X-Forwarded-For entries written by these proxies are
+      # # used to work out the client address for login lockouts. Keep it to the proxy
+      # # itself (a /32); a range that contains clients lets them choose their own address.
+      # # Default: empty (no proxy is trusted; the connecting address is the client)
+      - CC_TRUSTED_PROXY_CIDRS=${CC_TRUSTED_PROXY_CIDRS:-}
+
+      # # ⚙️ Reverse proxy only: the header your proxy writes the client address to. The
+      # # proxy must overwrite or append to it on every request.
+      # # Default: empty (X-Forwarded-For)
+      - CC_FORWARDED_HEADER=${CC_FORWARDED_HEADER:-}
 
       # # ⚙️ Toggle to enable or disable the signup feature/page for public users.
       # # Default: false
@@ -90,8 +106,14 @@ services:
 
       # # ⚙️ Configure the server session timeout.
       # # Note: On restart, sessions are logged out unless persistence below is enabled.
-      # # Default: 525960m  (1 year)
-      # - CC_SESSION_TIMEOUT=525960m
+      # # Default: 1440m  (1 day)
+      # - CC_SESSION_TIMEOUT=1440m
+
+      # # ⚙️ How long a session that has not logged in is kept (the login page creates one).
+      # # Kept short so that visitors who never log in cannot pile up sessions.
+      # # A login page left open longer than this must be reloaded before signing in.
+      # # Default: 30m
+      # - CC_ANONYMOUS_SESSION_TIMEOUT=30m
 
       # # ⚙️ Keep login sessions across server restarts in the existing H2/PostgreSQL database.
       # # Requires persistent database storage (the /database volume above for H2).
@@ -105,14 +127,14 @@ services:
       # - CC_MAX_WS_GLOBAL_CONNECTIONS=-1
 
       # # ⚙️ Maximum number of WebSocket connections allowed per user (default: -1 for unlimited).
-      # # Supported only in P2P mode.
+      # # Applies in P2P and P2S mode.
       # # Note: This value represents the maximum connections allowed per individual user.
       # - CC_MAX_WS_CONNECTIONS_PER_USER=-1
 
       # # ⚙️ Maximum P2P signaling messages allowed per WebSocket session per second.
       # # Short bursts up to this limit are allowed; excess messages are dropped.
-      # # Set to 0 or less to disable the limiter. Default: -1 (disabled)
-      # - CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC=-1
+      # # Set to 0 or less to disable the limiter. Default: 50
+      # - CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC=50
 
       # # ------------------------------------------------- # #
       # #    Brute Force Attack (BFA) Protection Settings   # #
@@ -170,10 +192,11 @@ services:
       # - CC_SERVER_DB_USERNAME=clipcascade
 
       # # ⚙️ Sets a password for encrypting the user database. Default uses H2 file mode.
-      # # Replace `<file password>` and `<user password>` with secure values.
+      # # Two passwords of your own separated by one space: the file password, then the
+      # # user password. There is no default: the server refuses to start without it,
+      # # on a placeholder from an example file, and on a one-word value.
       # # Once set, you must use the same password whenever you migrate the database.
-      # # Default password: `QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky`
-      # - CC_SERVER_DB_PASSWORD=QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky
+      - CC_SERVER_DB_PASSWORD=${CC_SERVER_DB_PASSWORD:?Set '<file password> <user password>' for H2}
 
       # # ⚙️ Configures the database URL. Default uses H2 file mode.
       # # Example for PostgreSQL: jdbc:postgresql://localhost:5432/clipcascade
@@ -239,3 +262,7 @@ services:
       # # ⚙️ Enables or disables the donations feature (internal feature).
       # # Default: false
       # - CC_DONATIONS_ENABLED=false
+
+volumes:
+  clipcascade_database:
+  clipcascade_logs:

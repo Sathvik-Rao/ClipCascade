@@ -5,6 +5,12 @@ import re
 MAX_SIZE = 2 ** 53 - 1
 SIZE_FIELD = "contentSizeBytes"
 LIMIT_HEADER = "x-clipcascade-receive-limit"
+# A protocol v2 frame can be several times larger than the content it carries:
+# Base64 for images and files, JSON escaping of text (six bytes for a control
+# character, seven once the envelope is nested in the relay frame), and Base64
+# again after encryption. The constant covers STOMP headers and envelope fields.
+FRAME_EXPANSION = 8
+FRAME_OVERHEAD_BYTES = 64 * 1024
 
 
 def valid_size(value):
@@ -22,8 +28,11 @@ def receive_limit_header(config):
 
 
 def capability_message(config):
+    # No binary transfer format is advertised. CCB1 carries no protocol v2
+    # envelope, so accepting it would bypass replay and metadata-binding
+    # checks; peers must keep using the JSON fragment format.
     return json.dumps({"_cc_keepalive": True,
-                       "capabilities": {"version": 1, "transferFormats": ["ccb1"], "receiveLimitBytes": receive_limit(config)}})
+                       "capabilities": {"version": 1, "transferFormats": [], "receiveLimitBytes": receive_limit(config)}})
 
 
 def read_capability(message, limits, peer):
@@ -35,6 +44,11 @@ def read_capability(message, limits, peer):
     value = capability["receiveLimitBytes"]
     if value is None or valid_size(value):
         limits[peer] = value
+
+
+def frame_limit(content_limit):
+    """Largest wire frame that can carry content_limit bytes of clipboard content."""
+    return content_limit * FRAME_EXPANSION + FRAME_OVERHEAD_BYTES
 
 
 def allows_content(limit, size):

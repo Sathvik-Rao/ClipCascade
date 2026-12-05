@@ -11,6 +11,7 @@ from core.config import Config
 from utils.request_manager import RequestManager
 from utils.transport_manager import TransportManager
 from utils.cipher_manager import CipherManager
+from utils.notification_manager import NotificationManager
 from utils.update_checker import UpdateChecker, parse_version
 from stomp_ws.stomp_manager import STOMPManager
 from p2p.p2p_manager import P2PManager
@@ -41,7 +42,9 @@ class Application:
         mutex_identifier=MUTEX_NAME,
     ):
         self._macos_shutdown_complete = False
-        self.update_checker = UpdateChecker(self.get_version_update_status)
+        self.update_checker = UpdateChecker(
+            self.get_version_update_status, enabled=self._update_notifications_enabled
+        )
         try:
             self.log_file_path = os.path.join(
                 get_program_files_directory(), log_file_path
@@ -173,10 +176,17 @@ class Application:
             not self.config.data["cipher_enabled"]
             or self.config.data.get("hashed_password") is not None
         ):
-            ws_conn_successful, msg = self._get_ws_manager().connect()
-            if ws_conn_successful:
-                self._get_ws_manager().is_login_phase = False
-                return False  # Reused saved login; keep its current storage.
+            try:
+                # The saved session cookie must never be sent to a server URL
+                # that the cleartext/mesh policy rejects.
+                Config.validate_server_url(self.config.data["server_url"])
+                ws_conn_successful, msg = self._get_ws_manager().connect()
+                if ws_conn_successful:
+                    self._get_ws_manager().is_login_phase = False
+                    return False  # Reused saved login; keep its current storage.
+            except Exception as e:
+                logging.warning(f"Saved session rejected: {e}")
+                self.config.data["cookie"] = None
 
         # enable login form
         used_saved_credentials = False
@@ -257,6 +267,10 @@ class Application:
     def _get_ws_manager(self):
         return self.transport_manager
 
+    def _update_notifications_enabled(self) -> bool:
+        config = getattr(self, "config", None)
+        return config is not None and bool(config.data.get("update_notifications", True))
+
     def get_version_update_status(self) -> list | None:
         """
         Checks for a new version of the application by comparing the current version
@@ -287,26 +301,36 @@ class Application:
         return None  # Unknown/offline: retain the last successful result.
 
     def get_donation_url(self) -> str:
-        try:
-            metadata = self.request_manager.get_metadata()
-            if metadata is not None:
-                return metadata.get("funding", None)
-        except Exception as e:
-            logging.error(f"Error fetching metadata: {e}")
-        return None
+        """Fetch the donation link. Called by the tray when Donate is chosen, never at startup."""
+        metadata = self.request_manager.get_metadata()
+        if not isinstance(metadata, dict):
+            return None
+        return metadata.get("funding")
 
     def logoff_and_exit(self):
         try:
             self._get_ws_manager().disconnect()
             self.request_manager.logout()
-            self.config.data["hashed_password"] = None
-            self.config.data["cookie"] = None
             self.config.data["maxsize"] = None
-            self.config.data["password"] = ""
-            self.config.data["csrf_token"] = ""
-            self.config.save()
+            removed = self.config.clear_secrets()
+            saved = self.config.save()
         except Exception as e:
             raise Exception(f"Error during logging off: {e}")
+        if not (removed and saved):
+            # A logout that leaves the session cookie or the encryption key
+            # behind must not look like a clean one.
+            if self.config.unremoved_secrets:
+                detail = (
+                    "its entries could not be removed from the OS credential store. "
+                    "Unlock the credential store and remove the entries of the "
+                    f"'{Config.KEYRING_SERVICE}' service by hand."
+                )
+            else:
+                detail = (
+                    "the settings file could not be rewritten. "
+                    f"Delete it by hand: {self.data_file_path}"
+                )
+            raise Exception("Saved login data may remain on this computer: " + detail)
 
     def banner(self):
         if PLATFORM.startswith(LINUX) and LINUX_USE_CLI_UI:
@@ -320,7 +344,14 @@ class Application:
         """Run on a worker while AppKit continues servicing native UI callbacks."""
         try:
             if logoff:
-                self.logoff_and_exit()
+                try:
+                    self.logoff_and_exit()
+                except Exception as error:
+                    # The macOS tray only logs a failed cleanup.
+                    NotificationManager(self.config).notify(
+                        f"{APP_NAME}: Error", str(error), preference=None,
+                    )
+                    raise
             else:
                 self._get_ws_manager().disconnect()
         finally:
@@ -363,12 +394,13 @@ class Application:
             self.update_checker.start()
             manual_login = self.authenticate_and_connect()
             if not self.config.save(commit_storage=manual_login):
+                # Secrets are only ever stored in the OS credential store, so a
+                # failed save is always a credential store or DATA file problem.
                 storage_help = (
                     "Check that the OS credential store is available, unlocked, and allows ClipCascade access. "
                     "If running from source, also check that the Python 'keyring' package is installed "
-                    "in the same environment used to run ClipCascade."
-                    if (self.config.data["use_keyring"] if manual_login else self.config.credentials_use_keyring)
-                    else "Check that the DATA file location is writable."
+                    "in the same environment used to run ClipCascade. "
+                    "Also check that the DATA file location is writable."
                 )
                 CustomDialog(
                     "ClipCascade is connected, but the login could not be saved. "
@@ -376,15 +408,13 @@ class Application:
                     + storage_help,
                     msg_type="warning",
                 ).mainloop()
-            donation_url = self.get_donation_url()
-
             sys_tray = TaskbarPanel(
                 on_connect_callback=self._get_ws_manager().manual_reconnect,
                 on_disconnect_callback=self._get_ws_manager().disconnect,
                 on_logoff_callback=self.logoff_and_exit,
                 new_version_available=self.update_checker.status,
                 github_url=GITHUB_URL,
-                donation_url=donation_url,
+                donation_url=self.get_donation_url,
                 ws_interface=self._get_ws_manager(),
                 config=self.config,
                 **({"on_shutdown_callback": self._shutdown_macos} if PLATFORM == MACOS else {}),

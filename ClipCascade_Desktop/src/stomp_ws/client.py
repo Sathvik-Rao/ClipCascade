@@ -6,16 +6,23 @@ import websocket
 import logging
 
 from core.constants import *
+from utils.websocket_redirects import disable_handshake_redirects
 
 VERSIONS = "1.0,1.1"
+
+disable_handshake_redirects()
 
 
 class Client:
 
-    def __init__(self, url, headers={}, on_close_callback=None, sslopt=None):
+    def __init__(self, url, headers={}, on_close_callback=None, sslopt=None, max_frame_bytes=None):
+        """
+        max_frame_bytes, when given, returns the largest inbound frame to parse.
+        """
 
         self.url = url
         self._ws_sslopt = sslopt
+        self._max_frame_bytes = max_frame_bytes
         self.ws = websocket.WebSocketApp(self.url, headers)
         self.ws.on_open = self._on_open
         self.ws.on_message = self._on_message
@@ -79,6 +86,13 @@ class Client:
             return
 
         logging.debug("STOMP receive (%d bytes)", len(message))
+        limit = self._max_frame_bytes() if self._max_frame_bytes is not None else None
+        if limit is not None and (
+            len(message) > limit
+            or (isinstance(message, str) and len(message.encode("utf-8")) > limit)
+        ):
+            logging.warning("STOMP: dropped frame larger than the receive limit (%d bytes)", limit)
+            return []
         frame = Frame.unmarshall_single(message)
         if frame is None:
             # Malformed frame — log and continue rather than killing the receive loop.

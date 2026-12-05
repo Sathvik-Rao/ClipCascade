@@ -1,5 +1,7 @@
 import json
 import logging
+from urllib.parse import urljoin, urlsplit
+
 import requests
 from core.constants import *
 from core.config import Config
@@ -8,11 +10,25 @@ from utils.ssl_helper import requests_verify_arg
 
 
 class RequestManager:
+    DEFAULT_TIMEOUT_SECONDS = (5, 15)
+
     def __init__(self, config: Config):
         self.config = config
+        # True when the last login() reached the server and the server refused
+        # the user name or password, as opposed to a failure to reach it.
+        self.login_rejected = False
 
     def _verify(self):
         return requests_verify_arg(self.config)
+
+    def _server_url(self) -> str:
+        """
+        The configured server URL, checked and normalised.
+
+        Every request to the server is built from this value, never from the
+        stored text, so nothing is sent to a host the URL policy did not see.
+        """
+        return Config.normalize_server_url(self.config.data["server_url"])
 
     @staticmethod
     def format_cookie(cookie: dict) -> str:
@@ -21,18 +37,36 @@ class RequestManager:
         """
         return f"JSESSIONID={cookie.get('JSESSIONID', '')};"
 
+    @staticmethod
+    def _origin(url: str) -> tuple:
+        parts = urlsplit(url.strip())
+        scheme = parts.scheme.lower()
+        return scheme, (parts.hostname or "").lower(), parts.port or {"http": 80, "https": 443}.get(scheme)
+
     def login(self) -> tuple[bool, str, dict]:
+        self.login_rejected = False
         try:
+            server_url = self._server_url()
+            login_url = server_url + LOGIN_URL
             session = requests.Session()
 
-            # Fetch the login page to get the CSRF token
+            # Redirects are never followed during login. requests would carry
+            # the session cookie, and for 307/308 the password itself, to any
+            # host the Location names, past the server URL policy check.
             response = session.get(
-                self.config.data["server_url"] + LOGIN_URL,
+                login_url,
                 verify=self._verify(),
+                timeout=self.DEFAULT_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
 
             if response.status_code != 200:
                 msg = f"Failed to fetch login page: {response.status_code}"
+                if response.is_redirect:
+                    msg += (
+                        f" (redirected to {urljoin(login_url, response.headers['Location'])}). "
+                        "Use the address the server redirects to as the server URL."
+                    )
                 logging.error(msg)
                 return False, msg, None
 
@@ -54,53 +88,48 @@ class RequestManager:
                 "_csrf": csrf_token,
             }
             response = session.post(
-                self.config.data["server_url"] + LOGIN_URL,
+                login_url,
                 data=form_data,
                 verify=self._verify(),
+                timeout=self.DEFAULT_TIMEOUT_SECONDS,
+                allow_redirects=False,
             )
-            if (
-                response.status_code == 200
-                and "bad credentials" not in response.text.lower()
-            ):
-                # login successful
+            if response.is_redirect:
+                # The server answers a login with a redirect: to "/" on
+                # success, back to the login page on failure. Only a target on
+                # the same origin is acceptable, and it is not followed.
+                target = urljoin(login_url, response.headers["Location"])
+                if self._origin(target) != self._origin(server_url):
+                    msg = f"Login failed: the server redirected to another origin ({target})"
+                    logging.error(msg)
+                    return False, msg, None
+                succeeded = not urlsplit(target).path.rstrip("/").endswith(LOGIN_URL)
+            else:
+                succeeded = (
+                    response.status_code == 200
+                    and "bad credentials" not in response.text.lower()
+                )
+            if succeeded:
                 cookie = session.cookies.get_dict()
                 logging.info(f"Login successful: {response.status_code}")
                 return True, "Login successful", cookie
-            else:
-                # login failed
-                msg = f"Login failed: {response.status_code}"
-                logging.error(msg)
-                return False, msg, None
+            # A redirect back to the login page, a "bad credentials" page or
+            # an authentication status is the server refusing this login.
+            self.login_rejected = (
+                response.is_redirect or response.status_code in (200, 401, 403)
+            )
+            msg = f"Login failed: {response.status_code}"
+            logging.error(msg)
+            return False, msg, None
         except Exception as e:
             msg = f"An error occurred during login: {e}"
             logging.error(msg)
             return False, msg, None
 
-    def binary_recipients(self):
-        """An authenticated, per-transfer snapshot; old servers fall back to v1."""
-        try:
-            response = requests.get(self.config.data["server_url"].rstrip("/") + "/clipbinary/recipients",
-                                    headers={"Cookie": self.format_cookie(self.config.data["cookie"])},
-                                    verify=self._verify(), timeout=3)
-            if response.status_code != 200:
-                return None
-            plan = response.json()
-            peers = plan.get("recipients")
-            import re
-            if plan.get("format") != "ccb1" or not isinstance(peers, list) or len(peers) > 256:
-                return None
-            if not all(isinstance(peer, dict) and isinstance(peer.get("id"), str)
-                       and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", peer["id"])
-                       and type(peer.get("binary")) is bool for peer in peers):
-                return None
-            return {flag: [peer["id"] for peer in peers if peer["binary"] == flag] for flag in (False, True)}
-        except (requests.RequestException, ValueError, TypeError):
-            return None
-
     def maxsize(self) -> int:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + MAXSIZE_URL,
+                url=self._server_url() + MAXSIZE_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -120,7 +149,7 @@ class RequestManager:
     def get_server_mode(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + SERVER_MODE_URL,
+                url=self._server_url() + SERVER_MODE_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -138,7 +167,7 @@ class RequestManager:
     def get_stun_url(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + STUN_URL,
+                url=self._server_url() + STUN_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -169,7 +198,7 @@ class RequestManager:
     def logout(self):
         try:
             response = RequestManager.post(
-                url=self.config.data["server_url"] + LOGOUT_URL,
+                url=self._server_url() + LOGOUT_URL,
                 data={"_csrf": self.config.data["csrf_token"]},
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
@@ -184,7 +213,7 @@ class RequestManager:
     def get_csrf_token(self) -> str:
         try:
             response = RequestManager.get(
-                url=self.config.data["server_url"] + CSRF_URL,
+                url=self._server_url() + CSRF_URL,
                 headers={
                     "Cookie": RequestManager.format_cookie(self.config.data["cookie"])
                 },
@@ -204,7 +233,16 @@ class RequestManager:
         A generic GET mapper for handling GET requests.
         """
         try:
-            response = requests.get(url, headers=headers, verify=verify, timeout=timeout)
+            response = requests.get(
+                url,
+                headers=headers,
+                verify=verify,
+                timeout=RequestManager.DEFAULT_TIMEOUT_SECONDS if timeout is None else timeout,
+                # The private/mesh HTTP policy is checked against the configured
+                # server URL, not against wherever a redirect points. Following
+                # one would silently carry the session to an unchecked host.
+                allow_redirects=False,
+            )
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:
@@ -219,7 +257,14 @@ class RequestManager:
         A generic POST mapper for handling POST requests.
         """
         try:
-            response = requests.post(url, data=data, headers=headers, verify=verify)
+            response = requests.post(
+                url,
+                data=data,
+                headers=headers,
+                verify=verify,
+                timeout=RequestManager.DEFAULT_TIMEOUT_SECONDS,
+                allow_redirects=False,
+            )
             response.raise_for_status()  # Will raise an HTTPError if the HTTP request returned an unsuccessful status code
             return response
         except Exception as e:

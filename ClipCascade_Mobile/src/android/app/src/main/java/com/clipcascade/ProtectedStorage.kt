@@ -17,6 +17,22 @@ internal object ProtectedStorage {
     private const val TAG_BITS = 128
     private val keys = setOf("password", "hashed_password", "csrf_token")
 
+    /** The Keystore answered and holds no key for protected rows. */
+    class KeyUnavailableException : IllegalStateException("Protected storage key is unavailable")
+
+    /**
+     * Whether a failed read can never succeed later, so the stored row is
+     * worthless: the row is malformed, its key no longer exists, or it does
+     * not authenticate under the key. Everything else (a Keystore service
+     * error, a locked or busy Keystore, a database error) may be transient,
+     * and the caller must keep the row and try again.
+     */
+    fun isUnrecoverable(error: Throwable): Boolean =
+        error is KeyUnavailableException ||
+            error is IllegalArgumentException ||
+            error is javax.crypto.AEADBadTagException ||
+            error is android.security.keystore.KeyPermanentlyInvalidatedException
+
     @Synchronized
     fun read(storage: AsyncStorageBridge, name: String): String? {
         require(name in keys)
@@ -53,7 +69,7 @@ internal object ProtectedStorage {
     private fun key(create: Boolean): SecretKey {
         val keystore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (keystore.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
-        check(create) { "Protected storage key is unavailable" }
+        if (!create) throw KeyUnavailableException()
         return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").run {
             init(
                 KeyGenParameterSpec.Builder(

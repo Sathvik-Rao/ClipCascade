@@ -1,8 +1,12 @@
 # Use instead of a bundled proxy overlay when your proxy is another container.
+#
+# No proxy is trusted until you set CC_TRUSTED_PROXY_CIDRS in .env to your
+# proxy container's address on the shared network, as a /32. Until then every
+# client is counted as the proxy for login lockouts. See README.md.
 services:
   clipcascade:
     networks:
-      - proxy
+      proxy: {}
 
 networks:
   proxy:

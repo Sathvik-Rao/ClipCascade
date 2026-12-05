@@ -9,8 +9,8 @@ import os
 
 from utils.window_manager import center_window
 from utils.notification_manager import NotificationManager
-from utils.secret_storage import STORAGE_HELP
 from core.config import Config
+from core.server_url import trim_edges
 from core.clipboard_limit import (
     LIMIT_UNITS, NO_LOCAL_LIMIT, format_clipboard_limit, parse_clipboard_limit,
 )
@@ -102,6 +102,9 @@ class LoginForm(GuiWindow):
     ):
         super().__init__()
         self.config = config
+        # The form edits the saved settings. A size limit that only applied to
+        # the last connection attempt must not be shown or saved as the user's.
+        self.config.clear_runtime_override("max_clipboard_size_local_limit_bytes")
         self.on_login_callback = on_login_callback
         self.on_quit_callback = on_quit_callback
         self.cancelled = False
@@ -202,9 +205,12 @@ class LoginForm(GuiWindow):
             [server_label, self.server_url_entry],
             "Address of your ClipCascade server.\n\n"
             "Examples:\n"
-            "- Local server: http://localhost:8080\n"
-            "- LAN server: http://192.168.1.50:8080\n"
-            "- Reverse proxy/domain: https://clipcascade.example.com\n\n"
+            "- Local: http://localhost:8080\n"
+            "- LAN: http://192.168.1.50:8080\n"
+            "- Tailscale IP: http://100.x.y.z:8080\n"
+            "- Tailscale MagicDNS: http://clipcascade.tail-xxxx.ts.net:8080\n"
+            "- Public: https://clipcascade.example.com\n\n"
+            "HTTP is allowed for localhost, LAN, and Tailscale; use HTTPS on the public internet.\n"
             "Include protocol (http/https). Do not add /login or /clipsocket.",
         )
 
@@ -381,15 +387,6 @@ class LoginForm(GuiWindow):
             "\n"
             "Note: only works when encryption is disabled. Not recommended on shared or untrusted devices.",
         )
-
-        keyring_label = ttk.Label(self.security_settings_frame, text="Use OS credential storage:")
-        keyring_label.grid(row=3, column=0, padx=(0, 10), pady=5, sticky=tk.W)
-        self.use_keyring_var = tk.BooleanVar(value=self.config.data["use_keyring"])
-        self.use_keyring_checkbox = ttk.Checkbutton(
-            self.security_settings_frame, variable=self.use_keyring_var, takefocus=False,
-        )
-        self.use_keyring_checkbox.grid(row=3, column=1, padx=10, pady=5, sticky=tk.W)
-        self._add_tooltip([keyring_label, self.use_keyring_checkbox], STORAGE_HELP)
 
         # Keep the saved preference in bytes while editing in readable units.
         local_clipboard_size_label = ttk.Label(
@@ -636,7 +633,6 @@ class LoginForm(GuiWindow):
             ("download_notifications", self.download_notifications_var),
             ("clipboard_notifications", self.clipboard_notifications_var),
             ("save_password", self.save_password_var),
-            ("use_keyring", self.use_keyring_var),
             ("send_clipboard", self.send_clipboard_var),
             ("receive_clipboard", self.receive_clipboard_var),
             ("enable_image_sharing", self.enable_image_sharing_var),
@@ -860,21 +856,7 @@ class LoginForm(GuiWindow):
         return re.sub(r"/+$", "", entry)
 
     def _save_preference(self, field, value):
-        if getattr(self, "_restoring_storage_preference", False):
-            return
         if not self.config.save_preferences({field: value}):
-            if field == "use_keyring":
-                self._restoring_storage_preference = True
-                try:
-                    self.use_keyring_var.set(self.config.data["use_keyring"])
-                finally:
-                    self._restoring_storage_preference = False
-                CustomDialog(
-                    "Unable to save the credential storage preference. Existing saved data has been preserved. "
-                    "Check that the DATA file location is writable.",
-                    msg_type="error",
-                ).mainloop()
-                return
             CustomDialog("Unable to save device preferences.", msg_type="error").mainloop()
 
     def _change_clipboard_limit_unit(self, *_):
@@ -926,7 +908,7 @@ class LoginForm(GuiWindow):
         self.config.data["username"] = self.username_entry.get()
         self.config.data["password"] = self.password_entry.get()
         self.config.data["server_url"] = LoginForm.remove_trailing_slash(
-            self.server_url_entry.get().strip()
+            trim_edges(self.server_url_entry.get())
         )
         self.config.data["cipher_enabled"] = self.cipher_var.get()
         self.config.data["notification"] = self.notification_var.get()
@@ -948,7 +930,6 @@ class LoginForm(GuiWindow):
 
         self.config.data["salt"] = self.salt_entry.get()
         self.config.data["save_password"] = self.save_password_var.get()
-        self.config.data["use_keyring"] = self.use_keyring_var.get()
 
         try:
             self.config.data.update(self._clipboard_limit_preferences())
