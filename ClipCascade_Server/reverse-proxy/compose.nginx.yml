@@ -1,4 +1,8 @@
 services:
+  # Trust this proxy's own address and nothing else.
+  clipcascade:
+    environment:
+      CC_TRUSTED_PROXY_CIDRS: ${CC_TRUSTED_PROXY_CIDRS:-${CC_PROXY_IP:-10.207.119.2}/32}
   nginx:
     image: nginx:stable-alpine
     restart: unless-stopped
@@ -21,8 +25,10 @@ services:
         bind:
           create_host_path: false
     networks:
-      - backend
-      - edge
+      # A fixed address, so the server can trust exactly this proxy.
+      backend:
+        ipv4_address: ${CC_PROXY_IP:-10.207.119.2}
+      edge: {}
 
 networks:
   edge:

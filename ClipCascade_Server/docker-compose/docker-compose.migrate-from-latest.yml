@@ -45,9 +45,14 @@ services:
       # Only used if the user table is empty (fresh DB). Safe to set on migrate.
       - CC_INITIAL_ADMIN_PASSWORD=${CC_INITIAL_ADMIN_PASSWORD:-}
       - CC_UPDATE_CHECK_ENABLED=${CC_UPDATE_CHECK_ENABLED:-false}
+      # Reverse proxy only. Both are empty unless set in .env, which trusts no
+      # proxy: forwarding headers are ignored and the socket peer is the client.
+      # See .env.migrate.example before setting CC_TRUSTED_PROXY_CIDRS.
+      - CC_TRUSTED_PROXY_CIDRS=${CC_TRUSTED_PROXY_CIDRS:-}
+      - CC_FORWARDED_HEADER=${CC_FORWARDED_HEADER:-}
       - TZ=${TZ:-UTC}
       - JAVA_TOOL_OPTIONS=${JAVA_TOOL_OPTIONS:--Xmx4g -Xms512m}
-    mem_limit: ${CC_MEM_LIMIT:-5g}
+    mem_limit: ${CC_MEM_LIMIT:-6g}
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health"]
       interval: 30s

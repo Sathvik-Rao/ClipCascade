@@ -13,6 +13,11 @@ services:
       - CC_ALLOWED_ORIGINS=${CC_ALLOWED_ORIGINS:-http://localhost:8080}
       - CC_SERVER_DB_PASSWORD=${CC_SERVER_DB_PASSWORD:?Set '<file password> <user password>' for H2}
       - CC_P2P_ENABLED=true
+      # Reverse proxy only. Both are empty unless set in .env, which trusts no
+      # proxy: forwarding headers are ignored and the socket peer is the client.
+      # See .env.example before setting CC_TRUSTED_PROXY_CIDRS.
+      - CC_TRUSTED_PROXY_CIDRS=${CC_TRUSTED_PROXY_CIDRS:-}
+      - CC_FORWARDED_HEADER=${CC_FORWARDED_HEADER:-}
 
 volumes:
   clipcascade_database:

@@ -66,6 +66,18 @@ services:
       # # Default: http://localhost:8080
       - CC_ALLOWED_ORIGINS=${CC_ALLOWED_ORIGINS:-http://localhost:8080}
 
+      # # ⚙️ Reverse proxy only: the address of your proxy, as a comma-separated list of
+      # # addresses or CIDRs. Only X-Forwarded-For entries written by these proxies are
+      # # used to work out the client address for login lockouts. Keep it to the proxy
+      # # itself (a /32); a range that contains clients lets them choose their own address.
+      # # Default: empty (no proxy is trusted; the connecting address is the client)
+      - CC_TRUSTED_PROXY_CIDRS=${CC_TRUSTED_PROXY_CIDRS:-}
+
+      # # ⚙️ Reverse proxy only: the header your proxy writes the client address to. The
+      # # proxy must overwrite or append to it on every request.
+      # # Default: empty (X-Forwarded-For)
+      - CC_FORWARDED_HEADER=${CC_FORWARDED_HEADER:-}
+
       # # ⚙️ Toggle to enable or disable the signup feature/page for public users.
       # # Default: false
       # - CC_SIGNUP_ENABLED=false
@@ -96,6 +108,12 @@ services:
       # # Note: On restart, sessions are logged out unless persistence below is enabled.
       # # Default: 1440m  (1 day)
       # - CC_SESSION_TIMEOUT=1440m
+
+      # # ⚙️ How long a session that has not logged in is kept (the login page creates one).
+      # # Kept short so that visitors who never log in cannot pile up sessions.
+      # # A login page left open longer than this must be reloaded before signing in.
+      # # Default: 30m
+      # - CC_ANONYMOUS_SESSION_TIMEOUT=30m
 
       # # ⚙️ Keep login sessions across server restarts in the existing H2/PostgreSQL database.
       # # Requires persistent database storage (the /database volume above for H2).
@@ -174,9 +192,10 @@ services:
       # - CC_SERVER_DB_USERNAME=clipcascade
 
       # # ⚙️ Sets a password for encrypting the user database. Default uses H2 file mode.
-      # # Replace `<file password>` and `<user password>` with secure values.
+      # # Two passwords of your own separated by one space: the file password, then the
+      # # user password. There is no default: the server refuses to start without it,
+      # # on a placeholder from an example file, and on a one-word value.
       # # Once set, you must use the same password whenever you migrate the database.
-      # # Default password: `QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky`
       - CC_SERVER_DB_PASSWORD=${CC_SERVER_DB_PASSWORD:?Set '<file password> <user password>' for H2}
 
       # # ⚙️ Configures the database URL. Default uses H2 file mode.
