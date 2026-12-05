@@ -14,6 +14,27 @@ import jakarta.servlet.http.HttpServletRequest;
 
 public class IpAddressResolver {
 
+    // Set once at startup from the application's configuration
+    // (CC_TRUSTED_PROXY_CIDRS, CC_FORWARDED_HEADER). Until then, and when the
+    // settings are absent, no proxy is trusted.
+    private static volatile String trustedProxyCidrs;
+    private static volatile String forwardedHeader = IpResolverConstants.DEFAULT_FORWARDED_HEADER;
+
+    /**
+     * Applies the proxy settings resolved by Spring.
+     *
+     * They used to be read straight from the process environment here, so a
+     * value supplied any other way Spring accepts (a properties file, a
+     * command-line argument, a system property) was silently ignored, unlike
+     * every other CC_* setting.
+     */
+    public static void configure(String trustedCidrs, String headerName) {
+        trustedProxyCidrs = trustedCidrs;
+        forwardedHeader = headerName == null || headerName.isBlank()
+                ? IpResolverConstants.DEFAULT_FORWARDED_HEADER
+                : headerName.trim();
+    }
+
     public static String getUserIpAddress() {
 
         Object requestAttributes = RequestContextHolder.getRequestAttributes();
@@ -23,7 +44,7 @@ public class IpAddressResolver {
         }
 
         HttpServletRequest request = ((ServletRequestAttributes) requestAttributes).getRequest();
-        return resolve(socketRequest(request), System.getenv("CC_TRUSTED_PROXY_CIDRS"), forwardedHeader());
+        return resolve(socketRequest(request), trustedProxyCidrs, forwardedHeader);
     }
 
     /**
@@ -47,8 +68,8 @@ public class IpAddressResolver {
     /**
      * Pure resolution, with configuration passed in so it can be tested.
      *
-     * The env is read once at the public entry point above; everything below
-     * this line is a function of its arguments.
+     * The configured values are read at the public entry point above;
+     * everything below this line is a function of its arguments.
      */
     public static String resolve(
             HttpServletRequest request, String trustedCidrs, String headerName) {
@@ -101,14 +122,6 @@ public class IpAddressResolver {
             joined.append(value);
         }
         return joined.toString();
-    }
-
-    private static String forwardedHeader() {
-        String configured = System.getenv("CC_FORWARDED_HEADER");
-        if (configured == null || configured.isBlank()) {
-            return IpResolverConstants.DEFAULT_FORWARDED_HEADER;
-        }
-        return configured.trim();
     }
 
     /**

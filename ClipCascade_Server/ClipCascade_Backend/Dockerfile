@@ -52,7 +52,8 @@ EXPOSE 8080
 #     fi && exec java -jar /app.jar"]
 USER 10001:10001
 
+# Shell form, so the port follows CC_PORT when the server is moved off 8080.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=45s --retries=3 \
-    CMD wget -qO- http://127.0.0.1:8080/health | grep -q OK || exit 1
+    CMD wget -qO- "http://127.0.0.1:${CC_PORT:-8080}/health" | grep -q OK || exit 1
 
 ENTRYPOINT ["java", "-jar", "/app.jar"]

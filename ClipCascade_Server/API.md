@@ -153,7 +153,7 @@ csrf = response.json()
 session.headers[csrf["headerName"]] = csrf["token"]
 
 # Reuse session for authenticated requests, including JSON mutations:
-# session.put(base + "/update-password", json={"newPassword": new_digest}, timeout=15)
+# session.put(base + "/update-password", json={"currentPassword": current_digest, "newPassword": new_digest}, timeout=15)
 ```
 
 Password fields in signup, registration, and password updates use the same
@@ -191,8 +191,18 @@ on every client because both inputs participate in key derivation.
   WebRTC channel. A client must close its data channels and peer connections when
   its session is revoked or it logs out.
 - Default HTTP inactivity timeout is `1440m` (24 hours), configurable by the operator with `CC_SESSION_TIMEOUT`.
-  Do not assume a live socket refreshes HTTP session activity. Check
+  It applies from a successful login. A session that has not logged in (the
+  login page creates one for its CSRF token) is kept for only
+  `CC_ANONYMOUS_SESSION_TIMEOUT`, default `30m`: fetch the login page and
+  submit the login without a long pause in between, or fetch a fresh token.
+- An open STOMP or P2P signaling WebSocket keeps the HTTP session it was opened
+  with from idling out; the server checks about every 20 seconds. The idle
+  timeout runs normally once that session has no open socket. Check
   `/validate-session` when resuming or troubleshooting a connection.
+- When that HTTP session ends for any reason (logout, revocation, expiry,
+  removal from the session store), its sockets are closed within about 20
+  seconds with code `1008`, reason `Session revoked`. Log in again before
+  reconnecting.
 - With session persistence disabled (default), a server restart loses in-memory
   sessions. JDBC persistence can retain unexpired sessions across restart; sockets
   always need reconnecting. Disabling persistence clears its stored sessions.
@@ -278,7 +288,7 @@ All routes here require a logged-in user, including the configuration endpoints.
 | GET | `/server-version` | `{"version":"..."}` for the running server. |
 | GET | `/clipbinary/recipients` | P2S only. `{"format":"ccb1","recipients":[{"id":"<STOMP session ID>","binary":true}]}` for the authenticated username; `Cache-Control: no-store`. See [P2S capabilities](#p2s-transfer-capabilities-and-recipient-discovery). |
 | GET | `/latest-server-version` | JSON fetched from the project's version URL; fields follow that upstream document. Can return `400` if fetching/parsing fails. |
-| PUT | `/update-password` | JSON `{"newPassword":"<SHA3-512 digest>"}`. Updates the current user's password and expires their sessions. |
+| PUT | `/update-password` | JSON `{"currentPassword":"<SHA3-512 digest>","newPassword":"<SHA3-512 digest>"}`. Updates the current user's password after checking the current one, and expires their sessions. A wrong or missing `currentPassword` returns `400`. |
 | DELETE | `/logout-session` | No body. Logs the current user out of all active sessions; returns a plain-text status. |
 
 ## Admin HTTP endpoints
@@ -307,7 +317,7 @@ All `/admin/*` routes below require an authenticated `ADMIN`. Mutations use
 | GET | `/admin/bfa-snapshot/page` | Paginated tracker rows, one per username/source IP. |
 | POST | `/admin/register-user` | JSON `{"username":"alice","password":"<SHA3-512 digest>","role":"USER","enabled":true}`. `enabled` defaults to `true` if omitted. |
 | PUT | `/admin/toggle-user-status` | JSON `{"username":"alice","enabled":"false"}` (string value). Expires the target user's sessions. |
-| PUT | `/admin/update-user-password` | JSON `{"username":"alice","newPassword":"<SHA3-512 digest>"}`. Expires the target user's sessions. |
+| PUT | `/admin/update-user-password` | JSON `{"username":"alice","newPassword":"<SHA3-512 digest>"}`. Expires the target user's sessions. Refused with `400` when `username` is the calling admin's own account; use `/update-password`, which checks the current password. |
 | PUT | `/admin/update-username` | JSON `{"oldUsername":"alice","newUsername":"alice2"}`. Expires sessions for the old username. |
 | PUT | `/admin/unlock-user` | JSON `{"username":"alice"}`. Clears user and per-IP lockout timers while retaining the tracker entry. |
 | DELETE | `/admin/delete-user` | JSON `{"username":"alice"}`. Expires sessions; the admin cannot be deleted. |
@@ -400,7 +410,8 @@ path; do not use string matching as a substitute for status handling.
 The status-update endpoint parses its string `enabled` with
 `Boolean.parseBoolean`: only case-insensitive `"true"` enables; other/missing values
 become false. Always send an explicit `"true"` or `"false"`. Registration's `enabled`
-is a JSON boolean instead. Password updates do not require an `oldPassword` field.
+is a JSON boolean instead. `/update-password` requires `currentPassword`; the admin
+route takes none and therefore refuses the calling admin's own account.
 Rename can also rename the admin and invalidates its sessions if it is the target.
 Deleting or renaming marks old user-info records for deletion, which can prevent
 immediate reuse of the old name until startup cleanup. There is no user-facing
@@ -476,7 +487,9 @@ STOMP versions `1.0,1.1`). A connection proceeds as follows:
 
 The server accepts `SEND` to `/app/cliptext` (legacy JSON) or `/app/clipbinary`
 (negotiated CCB1 binary), and `SUBSCRIBE` only to `/user/queue/cliptext`.
-Other send or subscription destinations are rejected. Both formats arrive on the
+Other send or subscription destinations are rejected. A socket holds one clipboard
+subscription: a second `SUBSCRIBE`, or one without an `id`, is refused and the
+socket closed, and only an `UNSUBSCRIBE` carrying the subscribed `id` frees it. Both formats arrive on the
 same subscription; distinguish binary messages by `content-type:application/octet-stream`.
 
 Wire example (`\0` below means one NUL byte, not the two characters backslash/zero;
@@ -585,7 +598,10 @@ Include `metadata.contentSizeBytes` when the original size is known: UTF-8 text
 bytes, encoded image file bytes, or the sum of file-content bytes, excluding
 headers, Base64, JSON, and encryption overhead. It is optional for legacy JSON and
 required for CCB1, with integer range `0..9007199254740991`. The relay uses a valid
-size to skip recipients whose advertised limit is smaller. A legacy sender still
+size to skip recipients whose advertised limit is smaller. It does not take the
+declared size on trust: a frame longer than `8 × size + 65536` bytes is treated as
+carrying `(frame length − 65536) / 8` bytes, rounded up, and a frame without a valid
+size is measured the same way. Keep frames within that bound of their content. A legacy sender still
 gets its own JSON echo unless it opted out or explicitly excluded itself via
 recipient selection; this preserves older Android clients' send completion behavior.
 Without a valid size, the relay cannot perform size-based filtering. Receivers
@@ -1257,14 +1273,15 @@ Client-relevant server settings (defaults from this tree):
 | --- | --- | --- |
 | `CC_PORT` | `8080` | HTTP listening port |
 | `CC_P2P_ENABLED` | `false` | Selects P2P instead of P2S |
-| `CC_ALLOWED_ORIGINS` | `*` | WebSocket allowed origin value; not HTTP CORS |
+| `CC_ALLOWED_ORIGINS` | `http://localhost:8080` | Exact WebSocket origins, comma separated; not HTTP CORS. `*` is refused at startup |
 | `CC_MAX_MESSAGE_SIZE_IN_MiB` | `1` | Base message size when byte override is not positive; nonpositive MiB falls back to 1 |
 | `CC_MAX_MESSAGE_SIZE_IN_BYTES` | `0` | Positive value overrides MiB setting |
 | `CC_P2P_STUN_URL` | `stun:stun.l.google.com:19302` | P2P ICE discovery URL |
 | `CC_MAX_WS_GLOBAL_CONNECTIONS` | `-1` | P2P global connection cap; `-1` unlimited |
 | `CC_MAX_WS_CONNECTIONS_PER_USER` | `-1` | Per-user connection cap (P2P and P2S); `-1` unlimited |
 | `CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC` | `50` | P2P token bucket; nonpositive disables |
-| `CC_SESSION_TIMEOUT` | `1440m` | HTTP session inactivity timeout |
+| `CC_SESSION_TIMEOUT` | `1440m` | HTTP session inactivity timeout, from login |
+| `CC_ANONYMOUS_SESSION_TIMEOUT` | `30m` | Inactivity timeout of a session that has not logged in; never longer than `CC_SESSION_TIMEOUT` |
 | `CC_SESSION_PERSISTENCE_ENABLED` | `false` | Opt-in JDBC sessions, H2/PostgreSQL |
 | `CC_SIGNUP_ENABLED` | `false` | Public registration and captcha |
 | `CC_CAPTCHA_DIFFICULTY_PERCENT` | `100` | Captcha presentation difficulty, clamped to 0–100 |

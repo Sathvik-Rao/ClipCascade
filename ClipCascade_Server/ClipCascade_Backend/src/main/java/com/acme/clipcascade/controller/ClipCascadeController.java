@@ -64,6 +64,8 @@ import org.springframework.web.bind.annotation.PutMapping;
 public class ClipCascadeController {
     private static final int OUTBOUND_CONNECT_TIMEOUT_MS = 3000;
     private static final int OUTBOUND_READ_TIMEOUT_MS = 5000;
+    static final String OWN_PASSWORD_VIA_ADMIN_ROUTE =
+            "Use /update-password to change your own password; it requires the current password";
 
     private final ClipCascadeProperties clipCascadeProperties;
     private final UserService userService;
@@ -709,15 +711,26 @@ public class ClipCascadeController {
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
+        // This route takes no current password. Letting it target the caller
+        // would let a stolen admin session replace the admin password without
+        // knowing it, so the admin's own password changes only through
+        // /update-password, which verifies the current one.
+        String target = payload.get("username");
+        boolean ownAccount = target != null
+                && target.equalsIgnoreCase(userPrincipal.getUsername());
+
         return ResponseEntityUtil.conditionalExecuteOrError(
                 userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.buildResponse(
-                        facadeUserService.updatePassword(
-                                payload.get("username"),
-                                payload.get("newPassword"),
-                                sessionService) != null,
-                        "Password updated successfully",
-                        "Invalid user or password"),
+                () -> ResponseEntityUtil.conditionalExecuteOrError(
+                        !ownAccount,
+                        () -> ResponseEntityUtil.buildResponse(
+                                facadeUserService.updatePassword(
+                                        target,
+                                        payload.get("newPassword"),
+                                        sessionService) != null,
+                                "Password updated successfully",
+                                "Invalid user or password"),
+                        OWN_PASSWORD_VIA_ADMIN_ROUTE),
                 "Forbidden");
     }
 

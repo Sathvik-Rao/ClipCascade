@@ -87,7 +87,7 @@ public class SecurityConfiguration {
 
 	@Bean
 	public SecurityFilterChain securityFilterChain(HttpSecurity http, SessionRegistry sessionRegistry,
-			LiveWebSocketService liveWebSockets) throws Exception {
+			LiveWebSocketService liveWebSockets, SessionLifetime sessionLifetime) throws Exception {
 		var logoutRedirect = new SimpleUrlLogoutSuccessHandler();
 		logoutRedirect.setDefaultTargetUrl("/login?logout");
 		return http
@@ -110,7 +110,8 @@ public class SecurityConfiguration {
 						.successHandler(
 								new CustomAuthenticationSuccessHandler(
 										bruteForceProtectionService,
-										facadeUserService))) // <- Custom authentication success handler
+										facadeUserService,
+										sessionLifetime))) // <- Custom authentication success handler
 				.logout(logout -> logout
 						.logoutUrl("/logout") // The URL to submit a logout request
 						.addLogoutHandler((request, response, authentication) -> {

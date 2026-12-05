@@ -80,7 +80,9 @@ public class SessionPersistenceConfiguration {
         @Bean
         @DependsOn("sessionStorageInitializer")
         JdbcIndexedSessionRepository sessionRepository(DataSource dataSource,
-                @Value("${server.servlet.session.timeout}") Duration timeout) {
+                SessionLifetime sessionLifetime,
+                @Value("${app.session.cleanup-cron:" + JdbcIndexedSessionRepository.DEFAULT_CLEANUP_CRON + "}")
+                String cleanupCron) {
             // Use independent transactions on the same JDBC connection source for session writes,
             // including when a request is changing an account in a JPA transaction.
             TransactionTemplate transactions = new TransactionTemplate(
@@ -88,7 +90,13 @@ public class SessionPersistenceConfiguration {
             transactions.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
             JdbcIndexedSessionRepository repository = new JdbcIndexedSessionRepository(
                     new JdbcTemplate(dataSource), transactions);
-            repository.setDefaultMaxInactiveInterval(timeout);
+            // A new session belongs to a visitor that has not logged in, so it
+            // starts short; a successful login raises it to the configured timeout.
+            repository.setDefaultMaxInactiveInterval(Duration.ofSeconds(sessionLifetime.anonymousSeconds()));
+            // The repository deletes expired rows on this schedule once Spring
+            // initialises it as a bean. Stated here so that the table's only
+            // cleanup does not hinge on a framework default.
+            repository.setCleanupCron(cleanupCron);
             // Explicit logout must also revoke sessions configured with no inactivity limit.
             repository.setDeleteSessionQuery("DELETE FROM SPRING_SESSION WHERE SESSION_ID = ?");
             return repository;

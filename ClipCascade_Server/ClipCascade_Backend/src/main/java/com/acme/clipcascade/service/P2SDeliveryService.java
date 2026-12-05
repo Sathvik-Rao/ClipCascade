@@ -47,6 +47,11 @@ public class P2SDeliveryService {
     private static final String RECEIVE_LIMIT_ATTRIBUTE = P2SDeliveryService.class.getName() + ".receiveLimit";
     private static final long MAX_SIZE = (1L << 53) - 1;
     private static final String DESTINATION = "/queue/cliptext";
+    // Largest frame a client builds for a given content size: content times
+    // FRAME_EXPANSION plus FRAME_OVERHEAD (Base64, JSON escaping, envelope and
+    // STOMP headers). Keep in step with the clients' transfer limits.
+    static final long FRAME_EXPANSION = 8;
+    static final long FRAME_OVERHEAD = 64 * 1024;
 
     private final SimpMessagingTemplate messaging;
     private final SimpUserRegistry users;
@@ -80,6 +85,10 @@ public class P2SDeliveryService {
     }
 
     private static final String SUBSCRIBED_ATTRIBUTE = P2SDeliveryService.class.getName() + ".subscribed";
+    // Sockets counted against the per-account cap, and how many each account
+    // holds. Guarded by this service's lock.
+    private final Map<String, String> socketOwners = new java.util.HashMap<>();
+    private final Map<String, Integer> socketCounts = new java.util.HashMap<>();
 
     /**
      * Whether a CONNECT or SUBSCRIBE frame may proceed.
@@ -93,20 +102,68 @@ public class P2SDeliveryService {
         StompCommand command = headers.getCommand();
         if ((command == StompCommand.CONNECT || command == StompCommand.STOMP)
                 && maxConnectionsPerUser > 0 && headers.getUser() != null) {
-            SimpUser user = users.getUser(headers.getUser().getName());
-            return user == null || user.getSessions().size() < maxConnectionsPerUser;
+            return reserveSocket(headers.getUser().getName(), headers.getSessionId(),
+                    headers.getSessionAttributes(), maxConnectionsPerUser);
         }
         Map<String, Object> attributes = headers.getSessionAttributes();
         if (attributes == null) {
             return true;
         }
         if (command == StompCommand.SUBSCRIBE) {
-            return attributes.putIfAbsent(SUBSCRIBED_ATTRIBUTE, Boolean.TRUE) == null;
+            // Remember which subscription holds the slot, so that only its own
+            // UNSUBSCRIBE frees it.
+            String subscription = headers.getSubscriptionId();
+            return subscription != null
+                    && attributes.putIfAbsent(SUBSCRIBED_ATTRIBUTE, subscription) == null;
         }
         if (command == StompCommand.UNSUBSCRIBE) {
-            attributes.remove(SUBSCRIBED_ATTRIBUTE);
+            // An UNSUBSCRIBE naming any other id leaves the real subscription
+            // in place. Freeing the slot for it would admit a second
+            // subscription and duplicate every delivery to this socket.
+            String subscription = headers.getSubscriptionId();
+            if (subscription != null) {
+                attributes.remove(SUBSCRIBED_ATTRIBUTE, subscription);
+            }
         }
         return true;
+    }
+
+    /**
+     * Counts the socket against its account's cap, or refuses it.
+     *
+     * The check and the reservation happen under one lock. Reading the number
+     * of connected sockets and letting the frame through as two separate steps
+     * let a burst of parallel CONNECT frames all see the same count and all
+     * pass. The slot is released when the socket's disconnect event arrives,
+     * which Spring publishes for every socket, including one whose CONNECT was
+     * refused later in the handshake.
+     */
+    private synchronized boolean reserveSocket(String username, String session,
+            Map<String, Object> attributes, long maxConnectionsPerUser) {
+        if (session == null) {
+            return false;
+        }
+        // A socket that already closed will never produce another disconnect
+        // event, so a slot reserved for it now would never be released.
+        if (attributes != null && Boolean.TRUE.equals(attributes.get(CLOSED_ATTRIBUTE))) {
+            return false;
+        }
+        if (socketOwners.containsKey(session)) {
+            return true;
+        }
+        if (socketCounts.getOrDefault(username, 0) >= maxConnectionsPerUser) {
+            return false;
+        }
+        socketOwners.put(session, username);
+        socketCounts.merge(username, 1, Integer::sum);
+        return true;
+    }
+
+    private void releaseSocket(String session) {
+        String username = socketOwners.remove(session);
+        if (username != null) {
+            socketCounts.computeIfPresent(username, (key, count) -> count > 1 ? count - 1 : null);
+        }
     }
 
     @EventListener
@@ -127,6 +184,7 @@ public class P2SDeliveryService {
             var attributes = SimpMessageHeaderAccessor.wrap(event.getMessage()).getSessionAttributes();
             // The same attribute map is retained by inbound tasks queued before socket shutdown.
             if (attributes != null) attributes.put(CLOSED_ATTRIBUTE, true);
+            releaseSocket(event.getSessionId());
             receiveLimits.remove(event.getSessionId());
             binarySessions.remove(event.getSessionId());
             Subscriber removed = subscribers.remove(event.getSessionId());
@@ -251,6 +309,7 @@ public class P2SDeliveryService {
     public void sendBinary(String username, byte[] data, Long size, SimpMessageHeaderAccessor source) {
         Set<String> requested = requestedRecipients(source);
         if (requested == null) throw new IllegalArgumentException("Binary recipients are required");
+        long effective = effectiveSize(size, data.length);
         SimpUser user = users.getUser(username);
         if (user == null) return;
         for (var session : user.getSessions()) {
@@ -258,7 +317,7 @@ public class P2SDeliveryService {
             if (recipient.equals(source.getSessionId()) || !requested.contains(recipient)
                     || !binarySessions.contains(recipient)) continue;
             Long limit = receiveLimits.get(recipient);
-            if (size != null && limit != null && limit >= 0 && size > limit) continue;
+            if (limit != null && limit >= 0 && effective > limit) continue;
             var target = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
             target.setSessionId(recipient);
             target.setContentType(MimeTypeUtils.parseMimeType("application/octet-stream"));
@@ -279,15 +338,35 @@ public class P2SDeliveryService {
         }
     }
 
+    /**
+     * The size a receive limit is compared with.
+     *
+     * The declared size comes from the sender, so on its own a peer could
+     * understate it and push any message past a recipient's limit. The frame
+     * itself is measured here: a client never produces a frame larger than
+     * FRAME_EXPANSION times its content plus FRAME_OVERHEAD (the same bounds
+     * the clients use to size frames), so a frame of a given length carries at
+     * least the content computed below. A missing or invalid declaration falls
+     * back to that lower bound.
+     */
+    static long effectiveSize(Long declared, long frameLength) {
+        long carried = Math.max(0, frameLength - FRAME_OVERHEAD);
+        long lowerBound = (carried + FRAME_EXPANSION - 1) / FRAME_EXPANSION;
+        return declared == null ? lowerBound : Math.max(declared, lowerBound);
+    }
+
     public void send(String username, ClipboardData data, SimpMessageHeaderAccessor source) {
         Map<String, Object> attributes = source.getSessionAttributes();
         String sender = source.getSessionId();
         boolean noEcho = sender != null && attributes != null
                 && Boolean.TRUE.equals(attributes.get(NO_SELF_ECHO_ATTRIBUTE));
         Set<String> requested = requestedRecipients(source);
-        Long size = contentSize(data);
+        // The character count never exceeds the encoded byte length, so it is a
+        // safe lower bound for the frame size without encoding the payload again.
+        long size = effectiveSize(contentSize(data),
+                data.getPayload() == null ? 0 : data.getPayload().length());
         SimpUser user = users.getUser(username);
-        boolean needsFiltering = size != null && user != null && user.getSessions().stream().anyMatch(session -> {
+        boolean needsFiltering = user != null && user.getSessions().stream().anyMatch(session -> {
             Long limit = receiveLimits.get(session.getId());
             return !session.getId().equals(sender) && limit != null && limit >= 0 && size > limit;
         });
@@ -305,7 +384,7 @@ public class P2SDeliveryService {
             Long limit = receiveLimits.get(recipient);
             // A legacy sender must still receive its unlocking echo. Limits
             // affect other recipients, never the acknowledgment of that send.
-            if (!recipient.equals(sender) && size != null && limit != null && limit >= 0 && size > limit) continue;
+            if (!recipient.equals(sender) && limit != null && limit >= 0 && size > limit) continue;
             SimpMessageHeaderAccessor target = SimpMessageHeaderAccessor.create(SimpMessageType.MESSAGE);
             target.setSessionId(recipient);
             target.setLeaveMutable(true);
