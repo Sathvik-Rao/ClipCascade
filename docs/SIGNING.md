@@ -38,16 +38,22 @@ gpg --detach-sign --armor SHA256SUMS
 ## Android
 
 - Use a dedicated upload keystore (never commit keystores).
-- Configure Gradle signing configs via environment variables / CI secrets:
+- Local builds read the signing settings as Gradle properties, under the names
+  `android/app/build.gradle` uses. Put them in `~/.gradle/gradle.properties`, never in the
+  repository, then run `./gradlew assembleRelease` in `ClipCascade_Mobile/src/android`:
 
 ```properties
-# local.properties / CI secrets — do not commit
-CLIPCASCADE_STORE_FILE=...
-CLIPCASCADE_STORE_PASSWORD=...
-CLIPCASCADE_KEY_ALIAS=...
-CLIPCASCADE_KEY_PASSWORD=...
+MYAPP_UPLOAD_STORE_FILE=/absolute/path/to/upload.keystore
+MYAPP_UPLOAD_STORE_PASSWORD=...
+MYAPP_UPLOAD_KEY_ALIAS=...
+MYAPP_UPLOAD_KEY_PASSWORD=...
 ```
 
+- Without these properties the release APK is not signed. `./gradlew assembleRelease
+  -PsignReleaseWithDebugKey=true` signs it with the debug key instead, which is what CI checks.
+  That key is React Native's template debug key, which is public: anyone could sign an "update"
+  with it that Android would install over such an APK, keeping the app's data and stored
+  secrets. Use such an APK only for testing; never hand it to anyone.
 - For Play Store, enroll in Play App Signing and upload an AAB.
 - For sideload APKs, publish the APK + SHA-256 checksum.
 
