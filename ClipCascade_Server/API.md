@@ -34,8 +34,9 @@ a version number. Legacy JSON transfers remain supported.
    with official clients, also collect matching encryption settings: enabled
    (default `true`), PBKDF2 iterations (default `664937`), and extra salt (default
    empty string). The server does not supply these encryption settings.
-2. Obtain a pre-login CSRF token and cookie, submit the password digest, retain
-   the post-login cookies, and confirm identity with `/whoami`.
+2. Obtain a pre-login CSRF token and cookie, check the login page's sign-in
+   format, submit the login credential derived from the username and password,
+   retain the post-login cookies, and confirm identity with `/whoami`.
 3. Fetch `/csrf-token`, `/server-mode`, `/server-version`, and `/max-size`.
    In P2P mode, also fetch `/stun-url`.
 4. Establish the selected authenticated WebSocket transport. P2S uses STOMP;
@@ -74,12 +75,31 @@ name is normally `JSESSIONID`. The optional JDBC session store explicitly uses
 `JSESSIONID` too. Treat the cookie value as opaque and honor its path/domain and
 Secure attributes; never decode or invent it.
 
-1. `GET /login` and retain the cookies. Read the hidden `_csrf` input from the HTML.
-2. `POST /login` with form fields `username`, `password`, and `_csrf`, using the
-   same cookies. The password must be the **lowercase hexadecimal SHA3-512 digest
-   of the UTF-8 password**, matching the official clients. Do not use Keccak-512.
+1. `GET /login` and retain the cookies. Read the hidden `_csrf` and
+   `login_format` inputs from the HTML. If `login_format` is missing or is not
+   `2`, stop without sending anything: the server predates sign-in format 2, or
+   uses a newer sign-in format than this document describes.
+2. `POST /login` with form fields `username`, `password`, `login_format=2`, and
+   `_csrf`, using the same cookies. `password` is the
+   [login credential](#login-credential-format-2) derived from the username and
+   password, never the password itself.
 3. Successful login redirects to `/`; failed login redirects to `/login?error`.
    A redirect or an HTML response alone does not prove authentication succeeded.
+   The server can also answer:
+   - `409` with JSON `{"error":"login_upgrade_required"}`: the account still has a
+     password stored by a server from before sign-in format 2. Send the same
+     request once more, with the same cookies and token, adding `legacy_password`:
+     the lowercase hexadecimal SHA3-512 digest of the UTF-8 password (not
+     Keccak-512), with the username exactly as the account has it (a padded
+     username is refused). If it matches and the stored password has not changed
+     since the server checked it, the server stores the format 2 credential and
+     never accepts the digest for this account again. Send it only during a
+     sign-in with a password the user has just typed, never from a stored value,
+     and never for an account you have already signed in to with format 2.
+   - `426` (plain text, header `Upgrade: ClipCascade-login/2`): the request had no
+     `login_format=2`. Nothing was checked.
+   - `400` (plain text): `password` is not 64 lowercase hexadecimal characters, or
+     `legacy_password` is not 128. Nothing was checked.
 4. Verify the session with `GET /whoami`. Fetch `GET /csrf-token` after login to
    obtain the current token for subsequent mutations.
 
@@ -107,41 +127,64 @@ Example using Python with the `requests` package installed:
 import getpass
 import hashlib
 from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 import requests
 
 
-class CsrfParser(HTMLParser):
+def login_credential(username, password):
+    # Sign-in format 2; see "Login credential (format 2)" below.
+    stretched = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        b"ClipCascade login 2\x00" + username.encode("utf-8"),
+        664937,
+        dklen=32,
+    )
+    return hashlib.pbkdf2_hmac(
+        "sha256", stretched, b"ClipCascade login credential 2", 1, dklen=32
+    ).hex()
+
+
+class LoginPageParser(HTMLParser):
     token = None
+    login_format = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "input" and attrs.get("name") == "_csrf":
             self.token = attrs.get("value")
+        elif tag == "input" and attrs.get("name") == "login_format":
+            self.login_format = attrs.get("value")
 
 
 base = "http://localhost:8080"
 session = requests.Session()
 login_page = session.get(base + "/login", timeout=15)
 login_page.raise_for_status()
-parser = CsrfParser()
+parser = LoginPageParser()
 parser.feed(login_page.text)
 if not parser.token:
     raise RuntimeError("Login page did not provide a CSRF token")
+if parser.login_format != "2":
+    raise RuntimeError("The server does not use sign-in format 2; nothing was sent")
 
 username = input("Username: ")
 raw_password = getpass.getpass("Password: ")
-password = hashlib.sha3_512(raw_password.encode("utf-8")).hexdigest()
-response = session.post(
-    base + "/login",
-    data={"username": username, "password": password, "_csrf": parser.token},
-    allow_redirects=False,
-    timeout=15,
-)
-from urllib.parse import urlsplit
+form = {
+    "username": username,
+    "password": login_credential(username, raw_password),
+    "login_format": "2",
+    "_csrf": parser.token,
+}
+response = session.post(base + "/login", data=form, allow_redirects=False, timeout=15)
+if response.status_code == 409:
+    # The account was stored by an older server: prove the old value once.
+    form["legacy_password"] = hashlib.sha3_512(raw_password.encode("utf-8")).hexdigest()
+    response = session.post(base + "/login", data=form, allow_redirects=False, timeout=15)
 
 if response.status_code != 302 or urlsplit(response.headers.get("Location", "")).path != "/":
-    raise RuntimeError("Login failed: " + str(response.status_code))
+    raise RuntimeError("Login failed: " + str(response.status_code) + " " + response.text[:200])
 
 identity = session.get(base + "/whoami", allow_redirects=False, timeout=15)
 identity.raise_for_status()
@@ -153,30 +196,54 @@ csrf = response.json()
 session.headers[csrf["headerName"]] = csrf["token"]
 
 # Reuse session for authenticated requests, including JSON mutations:
-# session.put(base + "/update-password", json={"newPassword": new_digest}, timeout=15)
+# session.put(base + "/update-password", json={
+#     "currentPassword": login_credential(username, raw_password),
+#     "newPassword": login_credential(username, new_password),
+# }, timeout=15)
 ```
 
-Password fields in signup, registration, and password updates use the same
-SHA3-512 digest convention. The server applies BCrypt to the submitted value for
-storage. Usernames must be nonblank and cannot start or end with spaces. Roles
-are uppercase `USER` and `ADMIN`; admin registration permits only `USER`.
+Password fields in signup, registration, password updates, and renames take the
+same login credential, derived with the username the account will have. Any
+other value, the password itself or a SHA3-512 digest included, is refused with
+`400`. The server applies BCrypt to the submitted credential for storage.
+Usernames must be nonblank and cannot start or end with spaces. Roles are
+uppercase `USER` and `ADMIN`; admin registration permits only `USER`.
+
+### Login credential (format 2)
+
+```text
+stretched  = PBKDF2-HMAC-SHA256(
+                 password   = UTF8(originalPassword),
+                 salt       = UTF8("ClipCascade login 2") || 0x00 || UTF8(username),
+                 iterations = 664937,
+                 length     = 32 bytes)
+credential = lowercaseHex(PBKDF2-HMAC-SHA256(
+                 password   = stretched,
+                 salt       = UTF8("ClipCascade login credential 2"),
+                 iterations = 1,
+                 length     = 32 bytes))
+```
+
+The username and password are used exactly as typed, with no trimming or Unicode
+normalization. The iteration count and both labels are fixed; they do not follow
+the encryption settings. The result is 64 lowercase hexadecimal characters. Test
+vectors and the reasoning behind the format are in
+[`docs/LOGIN_FORMAT_2.md`](../docs/LOGIN_FORMAT_2.md).
 
 ### Credential and session lifecycle
 
-The digest is 128 lowercase hexadecimal characters. SHA3-512 and the clipboard
-PBKDF2 key are separate derivations: **keep the original password for encryption**.
-The server BCrypt-hashes the submitted credential; its validator only checks
-that a password is nonempty, not that it has the correct digest shape. Submitting
-plaintext during registration can therefore create an account incompatible with
-the official login convention. The login digest is itself a reusable credential;
+The login credential and the clipboard PBKDF2 key are separate derivations with
+different salts: **keep the original password for encryption**; the key cannot be
+computed from the credential. The credential is itself a reusable sign-in secret;
 protect it and the session cookie as you would a password.
 
 Usernames are used as supplied for login and key derivation; do not silently
 lowercase or normalize them. Registration checks existing names case-insensitively,
 while authentication looks up the supplied ID. Use the exact stored spelling.
 There is no application-level maximum-length contract beyond database/framework
-constraints. Username and password changes require deriving a new clipboard key
-on every client because both inputs participate in key derivation.
+constraints. Username and password changes require deriving a new login
+credential and a new clipboard key on every client, because both inputs
+participate in both derivations.
 
 - Multiple concurrent login sessions are allowed (no configured maximum).
 - `POST /logout` ends the current HTTP session and closes its STOMP or P2P
@@ -190,9 +257,19 @@ on every client because both inputs participate in key derivation.
 - Revoking signaling does not itself terminate an already-established direct
   WebRTC channel. A client must close its data channels and peer connections when
   its session is revoked or it logs out.
-- Default HTTP inactivity timeout is `525960m`, configurable by the operator.
-  Do not assume a live socket refreshes HTTP session activity. Check
+- Default HTTP inactivity timeout is `1440m` (24 hours), configurable by the operator with `CC_SESSION_TIMEOUT`.
+  It applies from a successful login. A session that has not logged in (the
+  login page creates one for its CSRF token) is kept for only
+  `CC_ANONYMOUS_SESSION_TIMEOUT`, default `30m`: fetch the login page and
+  submit the login without a long pause in between, or fetch a fresh token.
+- An open STOMP or P2P signaling WebSocket keeps the HTTP session it was opened
+  with from idling out; the server checks about every 20 seconds. The idle
+  timeout runs normally once that session has no open socket. Check
   `/validate-session` when resuming or troubleshooting a connection.
+- When that HTTP session ends for any reason (logout, revocation, expiry,
+  removal from the session store), its sockets are closed within about 20
+  seconds with code `1008`, reason `Session revoked`. Log in again before
+  reconnecting.
 - With session persistence disabled (default), a server restart loses in-memory
   sessions. JDBC persistence can retain unexpired sessions across restart; sockets
   always need reconnecting. Disabling persistence clears its stored sessions.
@@ -200,8 +277,9 @@ on every client because both inputs participate in key derivation.
 ### Signup sequence
 
 Fetch `/signup` for the CSRF token, then `/captcha` using the same cookie jar.
-Display the PNG to the user and submit the answer with the username, password
-**digest**, and CSRF token as URL-encoded form data. The captcha is 200 × 50 pixels
+Display the PNG to the user and submit the answer with the username, the
+**login credential** for that username and password, and the CSRF token as
+URL-encoded form data. The captcha is 200 × 50 pixels
 with 5–6 alphanumeric characters, compared case-insensitively. Fetching another
 captcha replaces the previous answer. Validation consumes the answer even on a
 failed attempt, so fetch a fresh captcha before retrying signup. Registration
@@ -249,9 +327,9 @@ These routes do not require authentication. Public mutations still require CSRF.
 | GET | `/health` | Plain text `OK`. |
 | GET | `/ping` | Plain text `pong`. |
 | GET | `/login` | Login HTML with a CSRF form token. |
-| POST | `/login` | Form fields `username`, `password`, `_csrf`; redirects as described above. |
+| POST | `/login` | Form fields `username`, `password` (login credential), `login_format=2`, `_csrf`, and after a `409` also `legacy_password`; answers as described above. |
 | GET | `/signup` | Signup HTML if enabled; otherwise redirects to `/`. |
-| POST | `/signup` | Form fields `username`, `password`, `captchaInput`, `_csrf`. Returns `User registered successfully` or `400` (for example, `Captcha validation failed` or `Signup is disabled`). Does not log the user in. |
+| POST | `/signup` | Form fields `username`, `password` (login credential), `captchaInput`, `_csrf`. Returns `User registered successfully` or `400` (for example, `Captcha validation failed` or `Signup is disabled`). Does not log the user in. |
 | GET | `/captcha` | PNG captcha when signup is enabled; keep its session cookies for signup. Returns an empty body when signup is disabled. |
 | GET | `/logout` | Logout confirmation HTML; does not itself perform logout. |
 | POST | `/logout` | CSRF-protected session logout; redirects to `/login?logout`. |
@@ -278,7 +356,7 @@ All routes here require a logged-in user, including the configuration endpoints.
 | GET | `/server-version` | `{"version":"..."}` for the running server. |
 | GET | `/clipbinary/recipients` | P2S only. `{"format":"ccb1","recipients":[{"id":"<STOMP session ID>","binary":true}]}` for the authenticated username; `Cache-Control: no-store`. See [P2S capabilities](#p2s-transfer-capabilities-and-recipient-discovery). |
 | GET | `/latest-server-version` | JSON fetched from the project's version URL; fields follow that upstream document. Can return `400` if fetching/parsing fails. |
-| PUT | `/update-password` | JSON `{"newPassword":"<SHA3-512 digest>"}`. Updates the current user's password and expires their sessions. |
+| PUT | `/update-password` | JSON `{"currentPassword":"<login credential>","newPassword":"<login credential>"}`. Updates the current user's password after checking the current one, and expires their sessions. A wrong or missing `currentPassword` returns `400`. An account whose password is still stored in the format of a server from before sign-in format 2 (a session from before the upgrade) gets `409`: sign out and sign in again first. |
 | DELETE | `/logout-session` | No body. Logs the current user out of all active sessions; returns a plain-text status. |
 
 ## Admin HTTP endpoints
@@ -305,10 +383,10 @@ All `/admin/*` routes below require an authenticated `ADMIN`. Mutations use
 | GET | `/admin/user-details/page` | Paginated user details, with an additional `enabled` field. |
 | GET | `/admin/online-users/page` | Paginated records with `username` and `connections`. |
 | GET | `/admin/bfa-snapshot/page` | Paginated tracker rows, one per username/source IP. |
-| POST | `/admin/register-user` | JSON `{"username":"alice","password":"<SHA3-512 digest>","role":"USER","enabled":true}`. `enabled` defaults to `true` if omitted. |
+| POST | `/admin/register-user` | JSON `{"username":"alice","password":"<login credential for alice>","role":"USER","enabled":true}`. `enabled` defaults to `true` if omitted. |
 | PUT | `/admin/toggle-user-status` | JSON `{"username":"alice","enabled":"false"}` (string value). Expires the target user's sessions. |
-| PUT | `/admin/update-user-password` | JSON `{"username":"alice","newPassword":"<SHA3-512 digest>"}`. Expires the target user's sessions. |
-| PUT | `/admin/update-username` | JSON `{"oldUsername":"alice","newUsername":"alice2"}`. Expires sessions for the old username. |
+| PUT | `/admin/update-user-password` | JSON `{"username":"alice","newPassword":"<login credential for alice>"}`. Expires the target user's sessions. Refused with `400` when `username` is the calling admin's own account; use `/update-password`, which checks the current password. |
+| PUT | `/admin/update-username` | JSON `{"oldUsername":"alice","newUsername":"alice2","newPassword":"<login credential for alice2>"}`. The username is part of the credential, so a rename always sets a password; without a valid `newPassword` it returns `400`. When `oldUsername` is the calling admin, also send `currentPassword`, the credential for the old name: a wrong one returns `400`, and an account still stored in the old format gets `409`. Expires sessions for the old username. |
 | PUT | `/admin/unlock-user` | JSON `{"username":"alice"}`. Clears user and per-IP lockout timers while retaining the tracker entry. |
 | DELETE | `/admin/delete-user` | JSON `{"username":"alice"}`. Expires sessions; the admin cannot be deleted. |
 | DELETE | `/admin/logout-user-session` | JSON `{"username":"alice"}`. Logs out all sessions for that user. |
@@ -400,7 +478,8 @@ path; do not use string matching as a substitute for status handling.
 The status-update endpoint parses its string `enabled` with
 `Boolean.parseBoolean`: only case-insensitive `"true"` enables; other/missing values
 become false. Always send an explicit `"true"` or `"false"`. Registration's `enabled`
-is a JSON boolean instead. Password updates do not require an `oldPassword` field.
+is a JSON boolean instead. `/update-password` requires `currentPassword`; the admin
+route takes none and therefore refuses the calling admin's own account.
 Rename can also rename the admin and invalidates its sessions if it is the target.
 Deleting or renaming marks old user-info records for deletion, which can prevent
 immediate reuse of the old name until startup cleanup. There is no user-facing
@@ -410,9 +489,8 @@ Example authenticated mutation, using the `session` initialized above:
 
 ```python
 # Administrative example; execute only when you intend to create this account.
-# new_digest = hashlib.sha3_512(new_password.encode("utf-8")).hexdigest()
 # result = session.post(base + "/admin/register-user", json={
-#     "username": "alice", "password": new_digest,
+#     "username": "alice", "password": login_credential("alice", new_password),
 #     "role": "USER", "enabled": True,
 # }, allow_redirects=False, timeout=15)
 # print(result.status_code, result.text)
@@ -476,7 +554,9 @@ STOMP versions `1.0,1.1`). A connection proceeds as follows:
 
 The server accepts `SEND` to `/app/cliptext` (legacy JSON) or `/app/clipbinary`
 (negotiated CCB1 binary), and `SUBSCRIBE` only to `/user/queue/cliptext`.
-Other send or subscription destinations are rejected. Both formats arrive on the
+Other send or subscription destinations are rejected. A socket holds one clipboard
+subscription: a second `SUBSCRIBE`, or one without an `id`, is refused and the
+socket closed, and only an `UNSUBSCRIBE` carrying the subscribed `id` frees it. Both formats arrive on the
 same subscription; distinguish binary messages by `content-type:application/octet-stream`.
 
 Wire example (`\0` below means one NUL byte, not the two characters backslash/zero;
@@ -585,7 +665,10 @@ Include `metadata.contentSizeBytes` when the original size is known: UTF-8 text
 bytes, encoded image file bytes, or the sum of file-content bytes, excluding
 headers, Base64, JSON, and encryption overhead. It is optional for legacy JSON and
 required for CCB1, with integer range `0..9007199254740991`. The relay uses a valid
-size to skip recipients whose advertised limit is smaller. A legacy sender still
+size to skip recipients whose advertised limit is smaller. It does not take the
+declared size on trust: a frame longer than `8 × size + 65536` bytes is treated as
+carrying `(frame length − 65536) / 8` bytes, rounded up, and a frame without a valid
+size is measured the same way. Keep frames within that bound of their content. A legacy sender still
 gets its own JSON echo unless it opted out or explicitly excluded itself via
 recipient selection; this preserves older Android clients' send completion behavior.
 Without a valid size, the relay cannot perform size-based filtering. Receivers
@@ -829,7 +912,6 @@ and mobile are encryption enabled, `664937` iterations, and empty extra salt.
 These values are local configuration and are not stored/distributed by this API.
 
 ```text
-loginCredential = lowercaseHex(SHA3-512(UTF8(originalPassword)))
 key = PBKDF2-HMAC-SHA256(
     password = UTF8(originalPassword),
     salt = UTF8(username + originalPassword + extraSalt),
@@ -838,15 +920,18 @@ key = PBKDF2-HMAC-SHA256(
 )
 ```
 
-Concatenation has **no delimiter**. Do not substitute the login digest as the
-PBKDF2 password, trim the extra salt, or add Unicode normalization.
+Concatenation has **no delimiter**. Do not substitute the login credential as
+the PBKDF2 password, trim the extra salt, or add Unicode normalization. The key
+does not depend on the sign-in format: it is the same for clients before and
+after sign-in format 2.
 
 Encrypt UTF-8 bytes of the serialized plaintext payload with AES-256-GCM using
 that 32-byte key and a fresh random nonce for **every** encryption. No additional
 authenticated data (AAD) is supplied. The authentication tag is 16 bytes.
-The desktop's PyCryptodome call generates a nonce (normally 16 bytes); nonce length
-is carried by the decoded field, so do not hard-code a 12-byte receive-only
-assumption. Preserve the supplied nonce length when decrypting.
+The official clients send a 12-byte nonce; older desktop versions sent 16 bytes,
+PyCryptodome's default. Nonce length is carried by the decoded field, so do not
+hard-code a 12-byte receive-only assumption. Preserve the supplied nonce length
+when decrypting.
 
 Encode nonce, ciphertext, and tag separately with standard padded Base64, then
 JSON-serialize this object **into a string** for the outer `payload`:
@@ -868,6 +953,7 @@ import base64
 import hashlib
 import json
 from Crypto.Cipher import AES
+from Crypto.Random import get_random_bytes
 
 
 def derive_key(username, original_password, extra_salt="", rounds=664937):
@@ -881,7 +967,8 @@ def derive_key(username, original_password, extra_salt="", rounds=664937):
 
 
 def encrypt_payload(plaintext, key):
-    cipher = AES.new(key, AES.MODE_GCM)  # Fresh random nonce each call.
+    # Fresh random 12-byte nonce each call, as the official clients send.
+    cipher = AES.new(key, AES.MODE_GCM, nonce=get_random_bytes(12))
     ciphertext, tag = cipher.encrypt_and_digest(plaintext.encode("utf-8"))
     return json.dumps({
         "nonce": base64.b64encode(cipher.nonce).decode("ascii"),
@@ -916,7 +1003,8 @@ Receive: transport → JSON envelope → reassemble if P2P → decrypt if enable
 
 Use this fixed nonce **only in a test**; production encryption must generate a
 fresh nonce. These values let a client in another language check the two password
-derivations and AES-GCM encoding independently of a running server.
+derivations and AES-GCM encoding independently of a running server. The 16-byte
+nonce is valid input for decryption; send 12 bytes in production.
 
 | Input | Value |
 | --- | --- |
@@ -927,7 +1015,14 @@ derivations and AES-GCM encoding independently of a running server.
 | Plaintext | `Hello 👋` (UTF-8, no trailing newline) |
 | Nonce, hexadecimal | `000102030405060708090a0b0c0d0e0f` |
 
-Expected login SHA3-512 digest:
+Expected login credential (format 2):
+
+```text
+c89198794905b60722d64a9b3182cc473dcde69be2fa7a4583ec76f0158803ef
+```
+
+Expected `legacy_password` (SHA3-512, sent only to move an account stored by an
+older server):
 
 ```text
 4b65d7b7acc886f9add07db3a5d42bf0032fe0109a1fd56f623c7093e8a59689f9246918a4f388034ddf393231eaba0742b3dc1840e4556270a729ce56098f35
@@ -1257,14 +1352,15 @@ Client-relevant server settings (defaults from this tree):
 | --- | --- | --- |
 | `CC_PORT` | `8080` | HTTP listening port |
 | `CC_P2P_ENABLED` | `false` | Selects P2P instead of P2S |
-| `CC_ALLOWED_ORIGINS` | `*` | WebSocket allowed origin value; not HTTP CORS |
+| `CC_ALLOWED_ORIGINS` | `http://localhost:8080` | Exact WebSocket origins, comma separated; not HTTP CORS. `*` is refused at startup |
 | `CC_MAX_MESSAGE_SIZE_IN_MiB` | `1` | Base message size when byte override is not positive; nonpositive MiB falls back to 1 |
 | `CC_MAX_MESSAGE_SIZE_IN_BYTES` | `0` | Positive value overrides MiB setting |
 | `CC_P2P_STUN_URL` | `stun:stun.l.google.com:19302` | P2P ICE discovery URL |
 | `CC_MAX_WS_GLOBAL_CONNECTIONS` | `-1` | P2P global connection cap; `-1` unlimited |
-| `CC_MAX_WS_CONNECTIONS_PER_USER` | `-1` | P2P per-user connection cap; `-1` unlimited |
-| `CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC` | `-1` | P2P token bucket; nonpositive disables |
-| `CC_SESSION_TIMEOUT` | `525960m` | HTTP session inactivity timeout |
+| `CC_MAX_WS_CONNECTIONS_PER_USER` | `-1` | Per-user connection cap (P2P and P2S); `-1` unlimited |
+| `CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC` | `50` | P2P token bucket; nonpositive disables |
+| `CC_SESSION_TIMEOUT` | `1440m` | HTTP session inactivity timeout, from login |
+| `CC_ANONYMOUS_SESSION_TIMEOUT` | `30m` | Inactivity timeout of a session that has not logged in; never longer than `CC_SESSION_TIMEOUT` |
 | `CC_SESSION_PERSISTENCE_ENABLED` | `false` | Opt-in JDBC sessions, H2/PostgreSQL |
 | `CC_SIGNUP_ENABLED` | `false` | Public registration and captcha |
 | `CC_CAPTCHA_DIFFICULTY_PERCENT` | `100` | Captcha presentation difficulty, clamped to 0–100 |
@@ -1301,7 +1397,9 @@ known-revoked cookie. Deliberate logout must disable automatic reconnection.
 | Symptom | Checks / action |
 | --- | --- |
 | A JSON endpoint returns HTML or a redirect | Disable automatic redirects during diagnosis; check `/whoami`, cookie scope, and session expiry. A followed `200` login page is not success. |
-| Login redirects to `?error` | Check exact username, lowercase SHA3-512 of original UTF-8 password, enabled status, and lockout. Do not double-hash the digest. |
+| Login redirects to `?error` | Check exact username, the [login credential](#login-credential-format-2) of the original UTF-8 password, enabled status, and lockout. |
+| Login returns `426` | Send `login_format=2` with the login credential; the server refuses the older SHA3-512 sign-in. |
+| Login returns `409` | The account was stored by an older server: repeat the request once with `legacy_password` during an interactive sign-in. |
 | Mutation returns `403` | Fetch a fresh CSRF token for the same session and use its named header; admin session-logout routes also return `403` for non-admins. |
 | Admin route returns `400 Forbidden` | Verify `/whoami` reports `ADMIN`; most controller checks use `400`, not `403`. |
 | WebSocket upgrade fails | Confirm mode/path, cookie, origin, proxy Upgrade support, TLS trust, and authentication. A public `/health` success does not establish a valid login. |
@@ -1325,7 +1423,7 @@ Use two sessions on the same account, plus a separate account to check routing.
 Run against both server modes and, where relevant, against desktop and mobile.
 These are implementation acceptance checks, not claims of automated test coverage.
 
-- [ ] Login succeeds with a digest and fails with an incorrect credential; JSON
+- [ ] Login succeeds with the login credential and fails with an incorrect one; JSON
       checks detect redirects/HTML and CSRF tokens are refreshed after re-login.
 - [ ] Signup retains its captcha session, handles consumed challenges, and logs
       in separately after successful registration.
@@ -1377,8 +1475,7 @@ When changing the protocol, update this guide alongside these sources:
 - [Desktop STOMP client](../ClipCascade_Desktop/src/stomp_ws/stomp_manager.py)
 - [Desktop P2P and fragmentation](../ClipCascade_Desktop/src/p2p/p2p_manager.py)
 - [Desktop encryption](../ClipCascade_Desktop/src/utils/cipher_manager.py)
-- [Desktop CCB1 codec](../ClipCascade_Desktop/src/utils/binary_protocol.py)
-- [Desktop recipient snapshot cache](../ClipCascade_Desktop/src/utils/relay_recipients.py)
+- [Desktop clipboard content decoding](../ClipCascade_Desktop/src/utils/binary_protocol.py)
 - [Desktop image/file serialization](../ClipCascade_Desktop/src/clipboard/clipboard_manager.py)
 - [Desktop configuration defaults](../ClipCascade_Desktop/src/core/config.py)
 - [Mobile key derivation](../ClipCascade_Mobile/src/App.js)

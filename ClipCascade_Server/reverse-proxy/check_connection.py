@@ -44,17 +44,38 @@ class ClientSession(requests.Session):
         return target
 
 
-class CsrfParser(HTMLParser):
+class LoginPageParser(HTMLParser):
     token = None
+    login_format = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         if tag == "input" and attrs.get("name") == "_csrf":
             self.token = attrs.get("value")
+        if tag == "input" and attrs.get("name") == "login_format":
+            self.login_format = attrs.get("value")
+
+
+LOGIN_FORMAT = "2"
+
+
+def login_credential(username, password):
+    """The sign-in credential of format 2 (docs/LOGIN_FORMAT_2.md)."""
+    stretched = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode("utf-8"),
+        b"ClipCascade login 2\x00" + username.encode("utf-8"),
+        664937,
+        32,
+    )
+    return hashlib.pbkdf2_hmac("sha256", stretched, b"ClipCascade login credential 2", 1, 32).hex()
 
 
 def request(session, method, url, **kwargs):
-    response = session.request(method, url, timeout=15, **kwargs)
+    return check_status(session.request(method, url, timeout=15, **kwargs))
+
+
+def check_status(response):
     if response.status_code >= 400:
         hints = {
             400: "Check HTTPS scheme, public port, and forwarded headers.",
@@ -69,16 +90,33 @@ def request(session, method, url, **kwargs):
 
 def login(session, base_url, username, password):
     page = request(session, "GET", base_url + "/login")
-    parser = CsrfParser()
+    parser = LoginPageParser()
     parser.feed(page.text)
     if not parser.token:
         raise CheckFailed("Login page has no CSRF token. Check the URL, SSO, and proxy challenge pages.")
+    if parser.login_format != LOGIN_FORMAT:
+        raise CheckFailed(
+            f"The server does not offer sign-in format {LOGIN_FORMAT} (it offers "
+            f"{parser.login_format or 'only format 1'}). Use the check_connection.py of the server's version."
+        )
     print("PASS: ClipCascade login page and CSRF token received.")
-    response = request(session, "POST", base_url + "/login", data={
+    form = {
         "username": username,
-        "password": hashlib.sha3_512(password.encode("utf-8")).hexdigest(),
+        "password": login_credential(username, password),
+        "login_format": LOGIN_FORMAT,
         "_csrf": parser.token,
-    })
+    }
+    response = session.request("POST", base_url + "/login", data=form, timeout=15)
+    if response.status_code == 409 and "login_upgrade_required" in response.text:
+        # The account is still stored in format 1: this sign-in, with the
+        # typed password, moves it (docs/LOGIN_FORMAT_2.md).
+        form["legacy_password"] = hashlib.sha3_512(password.encode("utf-8")).hexdigest()
+        response = session.request("POST", base_url + "/login", data=form, timeout=15)
+        if response.ok and "bad credentials" not in response.text.lower():
+            print("INFO: The account was moved to sign-in format 2.")
+    if response.status_code in (400, 426):
+        raise CheckFailed(f"HTTP {response.status_code}: {response.text.strip()}")
+    check_status(response)
     if "bad credentials" in response.text.lower():
         raise CheckFailed("Incorrect username or password (or the account is temporarily locked).")
     validation = request(session, "GET", base_url + "/validate-session")
@@ -167,7 +205,7 @@ def main():
         if args.hold_seconds < 0:
             raise CheckFailed("--hold-seconds must be zero or positive.")
         if parts.scheme == "http":
-            print("NOTE: HTTP sends the login digest and session cookie without TLS. Use only a trusted test network.")
+            print("NOTE: HTTP sends the login credential and session cookie without TLS. Use only a trusted test network.")
         if not args.direct and any(os.environ.get(k) for k in (
                 "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")):
             print("NOTE: Local proxy environment variables are set. Try --direct if only native clients fail.")

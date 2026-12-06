@@ -1,18 +1,30 @@
 import json
 import logging
-
+import threading
+import time
 
 from interfaces.ws_interface import WSInterface
 from utils import binary_protocol as binary
-from utils.relay_recipients import RelayRecipients
 from utils.reconnect import ReconnectMixin
 from stomp_ws.client import Client
 from core.config import Config
 from utils.cipher_manager import CipherManager
+from utils.protocol_v2 import (
+    CLOCK_SKEW_NOTICE,
+    ClockSkewRejected,
+    LegacyMessageRejected,
+    ReplayCache,
+    build_transport_frame,
+    claim_clock_skew_notice,
+    ensure_device_id,
+    extract_transport_envelope,
+    unwrap_inbound,
+    wrap_outbound,
+)
 from clipboard.clipboard_manager import ClipboardManager
-from utils.clipboard_echoes import ClipboardEchoes
 from utils.transfer_limits import (LIMIT_HEADER, SIZE_FIELD, receive_limit_header, valid_size,
-                                  metadata_size, allows_content, receive_limit, content_size)
+                                  metadata_size, allows_content, receive_limit, content_size,
+                                  frame_limit)
 from utils.notification_manager import NotificationManager
 from utils.request_manager import RequestManager
 from utils.ssl_helper import websocket_sslopt_for_config
@@ -27,12 +39,13 @@ else:
 class STOMPManager(ReconnectMixin, WSInterface):
     def __init__(self, config: Config, is_login_phase=True):
         self.config = config
-        self._relay_recipients = RelayRecipients()
         self._transfer_generation = 0
-        self._sent_echoes = ClipboardEchoes()
         self.clipboard_manager = ClipboardManager(self.config)
         self.cipher_manager = CipherManager(self.config)
         self.notification_manager = NotificationManager(self.config)
+        self.replay_cache = ReplayCache()
+        # One rejection notification per process; see _notify_rejection_once.
+        self._rejection_notified = False
         self.sys_tray: TaskbarPanel = None
         self.first_conn_lost = True
         self.is_login_phase = is_login_phase
@@ -68,7 +81,7 @@ class STOMPManager(ReconnectMixin, WSInterface):
                 return True, ""
             if self.client is not None:
                 self.client.disconnect()
-            cache = self._relay_recipients = RelayRecipients()
+            ensure_device_id(self.config.data)
             client = Client(
                 self.config.data["websocket_url"],
                 headers={
@@ -78,14 +91,23 @@ class STOMPManager(ReconnectMixin, WSInterface):
                 },
                 on_close_callback=lambda: self._on_close(client),
                 sslopt=websocket_sslopt_for_config(self.config),
+                max_frame_bytes=lambda: frame_limit(self.clipboard_manager.incoming_size_limit()),
             )
             self.client = client
             client.connect(
-                headers={"x-clipcascade-recipient-updates": "1", "x-clipcascade-binary": "ccb1", "x-clipcascade-no-self-echo": "true", LIMIT_HEADER: receive_limit_header(self.config)},
+                # Deliberately no x-clipcascade-binary (CCB1) and no
+                # x-clipcascade-recipient-updates: binary frames carry no
+                # protocol v2 envelope, and recipient snapshots only serve
+                # binary routing. Every clipboard message stays on the JSON
+                # path, where replay and metadata binding are enforced.
+                headers={
+                    "x-clipcascade-no-self-echo": "true",
+                    LIMIT_HEADER: receive_limit_header(self.config),
+                },
                 timeout=WEBSOCKET_TIMEOUT,
                 connectCallback=lambda _: client.subscribe(  # receive event
                     destination=SUBSCRIPTION_DESTINATION,
-                    callback=lambda frame: self._receive(frame, cache) if self.client is client and not self.disconnected else None,
+                    callback=lambda frame: self._receive(frame) if self.client is client and not self.disconnected else None,
                 ),
             )
             if self.disconnected:
@@ -122,7 +144,6 @@ class STOMPManager(ReconnectMixin, WSInterface):
     def _on_close(self, client=None):
         if client is not None and client is not self.client:
             return
-        self._relay_recipients.reset()
         self._transfer_generation += 1
         self.is_connected = False
         # Auto Reconnect
@@ -150,87 +171,76 @@ class STOMPManager(ReconnectMixin, WSInterface):
                 if payload_hash != self.clipboard_manager.previous_clipboard_hash:
                     if not valid_size(content_size_bytes):
                         content_size_bytes = content_size(payload, payload_type)
-                    plan = self._relay_recipients.get()
-                    if plan is None:
-                        plan = RequestManager(self.config).binary_recipients()
-                    encrypted = bool(self.config.data["cipher_enabled"])
-                    # Construct only the representations required by this snapshot.
-                    messages = []
-                    if plan is not None and plan[True]:
-                        try:
-                            raw = binary.encode_content(payload, payload_type, self.cipher_manager if encrypted else None)
-                        except ValueError as error:
-                            if str(error) != "Binary header too large":
-                                raise
-                            plan[False].extend(plan[True])
-                            plan[True] = []
-                        else:
-                            body = binary.encode_frame(raw, payload_type, {SIZE_FIELD: content_size_bytes}, encrypted)
-                            messages.append(("/app/clipbinary", body, {"content-type": binary.CONTENT_TYPE,
-                                "x-clipcascade-recipients": ",".join(plan[True])}, None))
-                    if plan is None or plan[False]:
-                        echo_key = None
-                        prepared = binary.legacy_content(payload, payload_type)
-                        if encrypted:
-                            envelope = self.cipher_manager.encrypt(prepared)
-                            echo_key = (payload_type, "encrypted", envelope["nonce"], envelope["tag"])
-                            prepared = CipherManager.encode_to_json_string(**envelope)
-                        body = json.dumps({"payload": prepared, "type": payload_type,
-                                           "metadata": {SIZE_FIELD: content_size_bytes}})
-                        headers = {} if plan is None else {"x-clipcascade-recipients": ",".join(plan[False])}
-                        messages.append((SEND_DESTINATION, body, headers, echo_key))
-                    for destination, body, headers, echo_key in messages:
-                        if (not is_current() or generation != self._transfer_generation or not self.is_connected
-                                or client is not self.client or not self.config.data.get("send_clipboard", True)):
-                            return
-                        if echo_key is not None:
-                            self._sent_echoes.remember(echo_key)
-                        try:
-                            client.send(destination=destination, body=body, headers=headers)
-                        except Exception:
-                            if echo_key is not None:
-                                self._sent_echoes.consume(echo_key)
-                            raise
+                    # Clipboard data leaves only as a protocol v2 envelope in a
+                    # JSON frame; binary CCB1 is never sent (see _connect_once).
+                    wire_payload = binary.legacy_content(payload, payload_type)
+                    if (not is_current() or generation != self._transfer_generation or not self.is_connected
+                            or client is not self.client or not self.config.data.get("send_clipboard", True)):
+                        return
+                    body = wrap_outbound(
+                        payload=wire_payload,
+                        payload_type=payload_type,
+                        config_data=self.config.data,
+                        cipher_manager=self.cipher_manager,
+                        cipher_enabled=bool(self.config.data["cipher_enabled"]),
+                    )
+                    # Persist device_id / send_counter for durable replay resistance.
+                    self.config.save()
+                    # The server relays only {payload, type, metadata}, so the
+                    # envelope travels inside payload or it does not arrive.
+                    frame = build_transport_frame(body, payload_type=payload_type)
+                    if valid_size(content_size_bytes):
+                        # Lets the server skip receivers below their limit. The
+                        # hint is not authenticated; receivers only ever drop on it.
+                        frame["metadata"] = {SIZE_FIELD: content_size_bytes}
+                    client.send(destination=SEND_DESTINATION, body=json.dumps(frame))
                     if generation == self._transfer_generation and client is self.client:
                         self.clipboard_manager.previous_clipboard_hash = payload_hash
         except Exception as e:
             logging.error(f"Failed to send data: {e}")
 
-    def _receive(self, frame: any, recipient_cache=None) -> str:
-        # Controls must be accepted before clipboard permissions or connection-ready checks.
-        parsed_body = None
-        if not isinstance(frame.body, bytes):
-            try:
-                parsed_body = json.loads(frame.body)
-                if (recipient_cache or self._relay_recipients).accept(parsed_body):
-                    return
-            except (ValueError, TypeError):
-                pass
+    def _receive(self, frame: any) -> str:
+        # Only JSON text frames can carry a protocol v2 envelope. A binary
+        # (CCB1) frame would skip replay, timestamp and metadata-binding checks,
+        # so it is refused here, before anything decodes it. This client never
+        # advertises CCB1, so a binary frame is unsolicited.
+        if not isinstance(frame.body, str):
+            logging.warning("Rejected binary STOMP frame: binary clipboard transfer is not supported")
+            return
         generation = self._transfer_generation
         if not self.config.data.get("receive_clipboard", True):
             return
+        # Taken before any parsing, so the skew check judges the frame by when
+        # it arrived rather than by how long this device took to process it.
+        received_at_ms = int(time.time() * 1000)
         try:
             if self.is_connected:
-                is_binary = isinstance(frame.body, bytes)
-                body = binary.decode_frame(frame.body) if is_binary else parsed_body
-                if not allows_content(receive_limit(self.config), metadata_size(body.get("metadata"))):
+                body = json.loads(frame.body)
+                if isinstance(body, dict) and "_cc_control" in body:
+                    # Relay control messages are never clipboard data and must
+                    # never reach decryption. This client does not request them.
+                    return
+                if isinstance(body, dict) and not allows_content(
+                    receive_limit(self.config), metadata_size(body.get("metadata"))
+                ):
+                    # The size hint is unauthenticated and can only cause a drop.
                     logging.info("Incoming clipboard content exceeds the local size limit")
                     return
-                payload = body["payload"]
-                payload_type = body.get("type", "text")
-                if is_binary:
-                    if body["encrypted"] != bool(self.config.data["cipher_enabled"]):
-                        raise ValueError("Encryption settings differ between devices")
-                    payload = binary.decode_content(payload, payload_type,
-                        self.cipher_manager if body["encrypted"] else None, receive_limit(self.config))
-                elif self.config.data["cipher_enabled"]:
-                    envelope = CipherManager.decode_from_json_string(payload)
-                    if self._sent_echoes.consume((payload_type, "encrypted", envelope["nonce"], envelope["tag"])):
-                        return
-                    payload = self.cipher_manager.decrypt(**envelope)
-                    del envelope
-
-                payload = binary.original_content(payload, payload_type)
+                # The opt-in is read once and applied at both steps: a frame
+                # from a pre-3.2.0 device has no envelope to extract, so the
+                # decision cannot be left to unwrap_inbound alone.
+                allow_legacy = bool(self.config.data.get("allow_legacy_v1"))
+                envelope = extract_transport_envelope(body, allow_legacy_v1=allow_legacy)
+                payload, payload_type = unwrap_inbound(
+                    envelope,
+                    cipher_manager=self.cipher_manager,
+                    cipher_enabled=bool(self.config.data["cipher_enabled"]),
+                    replay_cache=self.replay_cache,
+                    local_device_id=self.config.data.get("device_id") or None,
+                    allow_legacy_v1=allow_legacy,
+                    received_at_ms=received_at_ms,
+                )
+                payload = self.clipboard_manager.decode_inbound_content(payload, payload_type)
                 if generation != self._transfer_generation:
                     return
                 if self.clipboard_manager.has_clipboard_changed(payload, payload_type):
@@ -245,11 +255,58 @@ class STOMPManager(ReconnectMixin, WSInterface):
             logging.error(
                 "If cipher is enabled, please make sure it is enabled on all devices"
             )
+        except ValueError as e:
+            logging.warning(f"Rejected inbound clipboard message: {e}")
+            self._notify_rejection_once(e)
         except Exception as e:
             logging.error(f"Failed to receive data: {e}")
 
+    def _notify_rejection_once(self, error: ValueError) -> None:
+        """
+        Surface a rejected-message reason to the user, once per connection.
+
+        Every inbound message being refused looks exactly like "sync is quietly
+        broken", which is how an envelope-stripping relay went unnoticed. A
+        warning in a log file nobody reads is not enough for a failure that
+        stops the product working.
+        """
+        if isinstance(error, ClockSkewRejected):
+            self._notify_clock_skew_once()
+            return
+        # Matched by type, not by wording: the notice never fired while it
+        # searched the refusal text for words the message did not contain.
+        if self._rejection_notified or not isinstance(error, LegacyMessageRejected):
+            return
+        self._rejection_notified = True
+        self.notification_manager.notify(
+            title=f"{APP_NAME}: Incoming Clipboard Rejected ⚠️",
+            message=(
+                "Messages are arriving without protocol v2 metadata. Either a "
+                "device is still below 3.2.0, or the server is dropping the "
+                "envelope. Update every device, then reconnect."
+            ),
+        )
+
+    def _notify_clock_skew_once(self) -> None:
+        """
+        Tell the user, once per run, that a device's clock is wrong.
+
+        A device whose clock is more than ten minutes off has every message
+        refused, which otherwise looks like sync silently not working.
+        """
+        if not claim_clock_skew_notice():
+            return
+        # Off the receive thread: showing a notification can block for seconds.
+        threading.Thread(
+            target=self.notification_manager.notify,
+            kwargs={
+                "title": f"{APP_NAME}: Clipboard Update Rejected ⚠️",
+                "message": CLOCK_SKEW_NOTICE,
+            },
+            daemon=True,
+        ).start()
+
     def disconnect(self):
-        self._relay_recipients.reset()
         self._on_local_change()
         self._stop_reconnect()
         self.is_connected = False

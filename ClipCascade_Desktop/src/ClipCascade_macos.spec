@@ -37,12 +37,16 @@ a = Analysis(
 )
 pyz = PYZ(a.pure)
 
+# One-folder bundle, not one-file. A one-file app unpacks itself into $TMPDIR
+# at launch and runs from there; macOS deletes files under $TMPDIR that have
+# not been read for a few days, so a client left running for days lost its
+# bundled CA file and could no longer reconnect ("[Errno 2] No such file or
+# directory"). A one-folder bundle runs from inside the .app instead.
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name='ClipCascade',
     debug=False,
     bootloader_ignore_signals=False,
@@ -58,8 +62,17 @@ exe = EXE(
     entitlements_file=None,
     icon=['../../logo/logo.icns'],
 )
-app = BUNDLE(
+coll = COLLECT(
     exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    name='ClipCascade',
+)
+app = BUNDLE(
+    coll,
     name='ClipCascade.app',
     icon='../../logo/logo.icns',
     bundle_identifier=None,

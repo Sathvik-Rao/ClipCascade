@@ -40,6 +40,7 @@ import com.acme.clipcascade.service.OnlineUsersService;
 import com.acme.clipcascade.service.P2SDeliveryService;
 import com.acme.clipcascade.service.WebSocketStatsService;
 import com.acme.clipcascade.utils.ResponseEntityUtil;
+import com.acme.clipcascade.utils.LoginCredential;
 import com.acme.clipcascade.utils.TimeUtility;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -55,12 +56,25 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.ResponseBody;
+import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.web.client.RestTemplate;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.bind.annotation.PutMapping;
 
 @Controller
 public class ClipCascadeController {
+    private static final int OUTBOUND_CONNECT_TIMEOUT_MS = 3000;
+    private static final int OUTBOUND_READ_TIMEOUT_MS = 5000;
+    static final String OWN_PASSWORD_VIA_ADMIN_ROUTE =
+            "Use /update-password to change your own password; it requires the current password";
+    // A session opened before the server moved to sign-in format 2 can still
+    // belong to an account whose stored password is format 1. Such a password
+    // cannot be checked against a format 2 credential (docs/LOGIN_FORMAT_2.md).
+    static final String SIGN_IN_AGAIN_FIRST =
+            "Sign out and sign in again first: that moves your account to the new sign-in format.";
+    static final String RENAME_NEEDS_PASSWORD =
+            "Renaming an account needs a password for the new username";
+    static final String WRONG_CURRENT_PASSWORD = "Current password is incorrect";
 
     private final ClipCascadeProperties clipCascadeProperties;
     private final UserService userService;
@@ -355,19 +369,57 @@ public class ClipCascadeController {
                 "Forbidden");
     }
 
+    private RestTemplate restTemplateWithTimeouts() {
+        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
+        requestFactory.setConnectTimeout(OUTBOUND_CONNECT_TIMEOUT_MS);
+        requestFactory.setReadTimeout(OUTBOUND_READ_TIMEOUT_MS);
+        return new RestTemplate(requestFactory);
+    }
+
+    // Any signed-in user can ask for this and the dashboard does on every load,
+    // so one upstream fetch is shared for a while instead of one per request.
+    private static final long LATEST_VERSION_CACHE_MS = 60 * 60 * 1000L;
+    private final Object latestVersionLock = new Object();
+    private volatile Map<?, ?> latestVersionCache;
+    private volatile long latestVersionFetchedAt;
+    private static final long LATEST_VERSION_RETRY_MS = 5 * 60 * 1000L;
+    private volatile long latestVersionFailedAt;
+
     @GetMapping("/latest-server-version")
     public ResponseEntity<?> getLatestServerVersion() {
         return ResponseEntityUtil.executeWithResponse(() -> {
+            if (!clipCascadeProperties.isUpdateCheckEnabled()) {
+                return Collections.singletonMap("server", ServerConstants.APP_VERSION);
+            }
+            return cachedLatestVersion();
+        });
+    }
+
+    private Map<?, ?> cachedLatestVersion() {
+        Map<?, ?> cached = latestVersionCache;
+        if (cached != null && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+            return cached;
+        }
+        synchronized (latestVersionLock) {
+            if (latestVersionCache != null
+                    && System.currentTimeMillis() - latestVersionFetchedAt < LATEST_VERSION_CACHE_MS) {
+                return latestVersionCache;
+            }
+            if (System.currentTimeMillis() - latestVersionFailedAt < LATEST_VERSION_RETRY_MS) {
+                throw new IllegalStateException("Latest version lookup failed recently");
+            }
             try {
-                RestTemplate restTemplate = new RestTemplate();
-                String versionJson = restTemplate.getForObject(
+                String versionJson = restTemplateWithTimeouts().getForObject(
                         ServerConstants.VERSION_URL, String.class);
-                ObjectMapper objectMapper = new ObjectMapper();
-                return objectMapper.readValue(versionJson, Map.class);
+                Map<?, ?> fetched = new ObjectMapper().readValue(versionJson, Map.class);
+                latestVersionCache = fetched;
+                latestVersionFetchedAt = System.currentTimeMillis();
+                return fetched;
             } catch (Exception e) {
+                latestVersionFailedAt = System.currentTimeMillis();
                 throw new RuntimeException(e);
             }
-        });
+        }
     }
 
     @GetMapping("/admin/websocket-stats")
@@ -652,10 +704,15 @@ public class ClipCascadeController {
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
+        if (userService.hasLegacyPassword(userPrincipal.getUsername())) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(SIGN_IN_AGAIN_FIRST);
+        }
         return ResponseEntityUtil.buildResponse(
-                facadeUserService.updatePassword(
+                facadeUserService.updateOwnPassword(
                         userPrincipal.getUsername(),
-                        payload.get("newPassword"), sessionService) != null,
+                        payload.get("currentPassword"),
+                        payload.get("newPassword"),
+                        sessionService) != null,
                 "Password updated successfully",
                 "Invalid user or password");
     }
@@ -666,34 +723,69 @@ public class ClipCascadeController {
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
+        // This route takes no current password. Letting it target the caller
+        // would let a stolen admin session replace the admin password without
+        // knowing it, so the admin's own password changes only through
+        // /update-password, which verifies the current one.
+        String target = payload.get("username");
+        boolean ownAccount = target != null
+                && target.equalsIgnoreCase(userPrincipal.getUsername());
+
         return ResponseEntityUtil.conditionalExecuteOrError(
                 userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.buildResponse(
-                        facadeUserService.updatePassword(
-                                payload.get("username"),
-                                payload.get("newPassword"), sessionService) != null,
-                        "Password updated successfully",
-                        "Invalid user or password"),
+                () -> ResponseEntityUtil.conditionalExecuteOrError(
+                        !ownAccount,
+                        () -> ResponseEntityUtil.buildResponse(
+                                facadeUserService.updatePassword(
+                                        target,
+                                        payload.get("newPassword"),
+                                        sessionService) != null,
+                                "Password updated successfully",
+                                "Invalid user or password"),
+                        OWN_PASSWORD_VIA_ADMIN_ROUTE),
                 "Forbidden");
     }
 
+    /**
+     * Renames an account. The username salts the sign-in credential, so the
+     * request carries newPassword, the credential for the new username. For the
+     * caller's own account it also carries currentPassword, the credential for
+     * the old username, as /update-password does: a stolen admin session must
+     * not be able to replace the admin's password by renaming the account.
+     */
     @PutMapping("/admin/update-username")
     @Transactional
     public ResponseEntity<String> updateUsername(
             @AuthenticationPrincipal UserPrincipal userPrincipal,
             @RequestBody Map<String, String> payload) {
 
-        return ResponseEntityUtil.conditionalExecuteOrError(
-                userPrincipal.isAdmin(),
-                () -> ResponseEntityUtil.buildResponse(
-                        facadeUserService.updateUsername(
-                                payload.get("oldUsername"),
-                                payload.get("newUsername"),
-                                userPrincipal.getUsername(),
-                                sessionService) != null,
-                        "Username updated successfully",
-                        "Invalid user or username"),
-                "Forbidden");
+        if (!userPrincipal.isAdmin()) {
+            return ResponseEntity.status(HttpStatus.FORBIDDEN).body("Forbidden");
+        }
+        String oldUsername = payload.get("oldUsername");
+        String newCredential = payload.get("newPassword");
+        if (!LoginCredential.isCredential(newCredential)) {
+            return ResponseEntity.badRequest().body(RENAME_NEEDS_PASSWORD);
+        }
+        boolean ownAccount = oldUsername != null
+                && oldUsername.equalsIgnoreCase(userPrincipal.getUsername());
+        if (ownAccount) {
+            if (userService.hasLegacyPassword(userPrincipal.getUsername())) {
+                return ResponseEntity.status(HttpStatus.CONFLICT).body(SIGN_IN_AGAIN_FIRST);
+            }
+            if (!userService.passwordMatches(userPrincipal.getUsername(), payload.get("currentPassword"))) {
+                return ResponseEntity.badRequest().body(WRONG_CURRENT_PASSWORD);
+            }
+        }
+        return ResponseEntityUtil.buildResponse(
+                facadeUserService.updateUsername(
+                        oldUsername,
+                        payload.get("newUsername"),
+                        userPrincipal.getUsername(),
+                        newCredential,
+                        sessionService) != null,
+                "Username updated successfully",
+                "Invalid user or username");
     }
 
     @PutMapping("/admin/unlock-user")

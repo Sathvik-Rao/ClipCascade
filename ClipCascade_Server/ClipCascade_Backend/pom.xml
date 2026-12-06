@@ -5,7 +5,7 @@
 	<parent>
 		<groupId>org.springframework.boot</groupId>
 		<artifactId>spring-boot-starter-parent</artifactId>
-		<version>3.4.8</version>
+		<version>3.5.16</version>
 		<relativePath/> <!-- lookup parent from repository -->
 	</parent>
 	<groupId>com.acme</groupId>
@@ -35,6 +35,11 @@
 	</scm>
 	<properties>
 		<java.version>21</java.version>
+		<!-- Newer than Spring Boot 3.5.16 manages, for fixed advisories the image scan finds. -->
+		<tomcat.version>10.1.62</tomcat.version>
+		<netty.version>4.1.141.Final</netty.version>
+		<jackson-bom.version>2.21.9</jackson-bom.version>
+		<postgresql.version>42.7.15</postgresql.version>
 	</properties>
 
 	<dependencies>

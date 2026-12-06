@@ -2,7 +2,10 @@ package com.acme.clipcascade.utils;
 
 import java.util.function.Supplier;
 
+import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+
+import jakarta.persistence.EntityNotFoundException;
 
 public class ResponseEntityUtil {
     public static ResponseEntity<String> buildResponse(boolean condition, String successMessage, String errorMessage) {
@@ -13,8 +16,12 @@ public class ResponseEntityUtil {
     public static <T> ResponseEntity<T> executeWithResponse(Supplier<T> action) {
         try {
             return ResponseEntity.ok(action.get());
+        } catch (IllegalArgumentException e) {
+            return ResponseEntity.status(HttpStatus.BAD_REQUEST).body((T) "Invalid request");
+        } catch (EntityNotFoundException e) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body((T) "Not found");
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body((T) e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body((T) "Internal server error");
         }
     }
 
@@ -25,6 +32,13 @@ public class ResponseEntityUtil {
 
         return condition
                 ? successAction.get()
-                : ResponseEntity.badRequest().body((T) errorMessage);
+                : ResponseEntity.status(resolveErrorStatus(errorMessage)).body((T) errorMessage);
+    }
+
+    private static HttpStatus resolveErrorStatus(String errorMessage) {
+        if ("Forbidden".equalsIgnoreCase(errorMessage)) {
+            return HttpStatus.FORBIDDEN;
+        }
+        return HttpStatus.BAD_REQUEST;
     }
 }

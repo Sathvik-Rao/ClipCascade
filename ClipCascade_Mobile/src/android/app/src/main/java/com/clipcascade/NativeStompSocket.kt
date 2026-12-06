@@ -29,8 +29,14 @@ internal class NativeStompSocket(private val context: ReactApplicationContext) {
         val connection = Connection(id)
         sockets[id] = connection
         try {
+            // The URL was checked against the network policy in JavaScript. Only
+            // WebSocket schemes are accepted here, and the handshake must not
+            // follow a redirect to a host or scheme that policy never saw.
+            val scheme = url.substringBefore(':', "").lowercase()
+            require(scheme == "ws" || scheme == "wss") { "STOMP socket URL must use ws or wss." }
             val builder = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
+                .followRedirects(false).followSslRedirects(false)
             ServerTls.applyTo(builder)
             val request = Request.Builder().url(url)
             val address = request.build().url

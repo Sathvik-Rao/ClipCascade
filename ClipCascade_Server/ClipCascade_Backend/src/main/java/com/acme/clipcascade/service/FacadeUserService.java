@@ -7,9 +7,11 @@ import java.util.Set;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
 
+import org.springframework.lang.Nullable;
 import org.springframework.stereotype.Service;
 
 import com.acme.clipcascade.config.ClipCascadeProperties;
+import com.acme.clipcascade.config.P2PWebSocketHandler;
 import com.acme.clipcascade.constants.RoleConstants;
 import com.acme.clipcascade.constants.ServerConstants;
 import com.acme.clipcascade.model.IpAttemptDetails;
@@ -18,6 +20,7 @@ import com.acme.clipcascade.model.UserDetailsView;
 import com.acme.clipcascade.model.UserInfo;
 import com.acme.clipcascade.model.Users;
 import com.acme.clipcascade.utils.IpAddressResolver;
+import com.acme.clipcascade.utils.LoginCredential;
 import com.acme.clipcascade.utils.PagingUtility;
 import com.acme.clipcascade.utils.TimeUtility;
 import com.acme.clipcascade.utils.UserValidator;
@@ -28,26 +31,42 @@ public class FacadeUserService {
     private final UserService userService;
     private final UserInfoService userInfoService;
     private final ClipCascadeProperties clipCascadeProperties;
+    private final P2PWebSocketHandler p2pWebSocketHandler;
 
     public FacadeUserService(
             UserService userService,
             UserInfoService userInfoService,
-            ClipCascadeProperties clipCascadeProperties) {
+            ClipCascadeProperties clipCascadeProperties,
+            @Nullable P2PWebSocketHandler p2pWebSocketHandler) {
 
         this.userService = userService;
         this.userInfoService = userInfoService;
         this.clipCascadeProperties = clipCascadeProperties;
+        this.p2pWebSocketHandler = p2pWebSocketHandler;
     }
 
     public void insertDefaultAdminUserIfEmpty() {
         if (userService.isTableEmpty()) {
-            userService.doubleHashAndCreateUser(
-                    "admin",
-                    ServerConstants.DEFAULT_ADMIN_PASSWORD,
+            if (!clipCascadeProperties.isInitialAdminPasswordConfigured()) {
+                throw new IllegalStateException(
+                        "Empty user database. Set CC_INITIAL_ADMIN_PASSWORD before first startup.");
+            }
+            if (!UserValidator.isValidRawPassword(clipCascadeProperties.getInitialAdminPassword())) {
+                throw new IllegalStateException("CC_INITIAL_ADMIN_PASSWORD is too weak.");
+            }
+
+            String initialAdminUsername = clipCascadeProperties.getInitialAdminUsername();
+            if (!UserValidator.isValidUsername(initialAdminUsername)) {
+                throw new IllegalStateException("CC_INITIAL_ADMIN_USERNAME is invalid.");
+            }
+
+            userService.createUserFromRawPassword(
+                    initialAdminUsername,
+                    clipCascadeProperties.getInitialAdminPassword(),
                     RoleConstants.ADMIN,
                     true);
 
-            userInfoService.registerNewUser("admin");
+            userInfoService.registerNewUser(initialAdminUsername);
         }
     }
 
@@ -74,17 +93,19 @@ public class FacadeUserService {
             String oldUsername,
             String newUsername,
             String principalUsername,
+            String newCredential,
             SessionService sessionService) {
 
         if (!UserValidator.isValidUsername(oldUsername)
                 || !UserValidator.isValidUsername(newUsername)
+                || !LoginCredential.isCredential(newCredential)
                 || userService.userExists(newUsername)
                 || userInfoService.userExists(newUsername)) {
 
             return null;
         }
 
-        sessionService.logoutAllSessions(oldUsername);
+        revokeSessions(oldUsername, sessionService);
 
         UserInfo userInfo = userInfoService.markUserForDeletion(oldUsername);
         if (userInfo == null) {
@@ -94,7 +115,7 @@ public class FacadeUserService {
             userInfoService.registerNewUser(userInfo);
         }
 
-        return userService.updateUsername(oldUsername, newUsername);
+        return userService.updateUsername(oldUsername, newUsername, newCredential);
     }
 
     public boolean deleteUser(String username, SessionService sessionService) {
@@ -104,7 +125,7 @@ public class FacadeUserService {
             return false;
         }
 
-        sessionService.logoutAllSessions(username);
+        revokeSessions(username, sessionService);
 
         userInfoService.markUserForDeletion(username);
 
@@ -113,7 +134,7 @@ public class FacadeUserService {
 
     public Users updatePassword(String username, String newPassword, SessionService sessionService) {
         if (!UserValidator.isValidUsername(username)
-                || !UserValidator.isValidPassword(newPassword)) {
+                || !LoginCredential.isCredential(newPassword)) {
 
             return null;
         }
@@ -125,7 +146,25 @@ public class FacadeUserService {
 
         userInfoService.setPasswordChangeTime(username, TimeUtility.getCurrentTimeInSeconds());
 
-        return userService.updatePassword(username, newPassword);
+        Users updatedUser = userService.updatePassword(username, newPassword);
+        if (updatedUser != null) {
+            revokeSessions(username, sessionService);
+        }
+
+        return updatedUser;
+    }
+
+    public Users updateOwnPassword(
+            String username,
+            String currentPassword,
+            String newPassword,
+            SessionService sessionService) {
+
+        if (!userService.passwordMatches(username, currentPassword)) {
+            return null;
+        }
+
+        return updatePassword(username, newPassword, sessionService);
     }
 
     public Users updateUserStatus(
@@ -139,7 +178,7 @@ public class FacadeUserService {
             return null;
         }
 
-        sessionService.logoutAllSessions(username);
+        revokeSessions(username, sessionService);
 
         return userService.updateUserStatus(username, enable);
     }
@@ -272,6 +311,13 @@ public class FacadeUserService {
 
         for (String inactiveUser : inactiveUsers) {
             deleteUser(inactiveUser, sessionService);
+        }
+    }
+
+    private void revokeSessions(String username, SessionService sessionService) {
+        sessionService.logoutAllSessions(username);
+        if (p2pWebSocketHandler != null) {
+            p2pWebSocketHandler.closeSessionsForUser(username);
         }
     }
 }

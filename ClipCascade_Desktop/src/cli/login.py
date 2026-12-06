@@ -3,6 +3,7 @@ import os
 import re
 
 from core.config import Config
+from core.server_url import trim_edges
 from cli.info import CustomDialog
 from core.constants import *
 
@@ -15,6 +16,9 @@ class LoginForm:
         on_quit_callback=None,
     ):
         self.config = config
+        # The form edits the saved settings. A size limit that only applied to
+        # the last connection attempt must not be shown or saved as the user's.
+        self.config.clear_runtime_override("max_clipboard_size_local_limit_bytes")
         self.on_login_callback = on_login_callback
         self.on_quit_callback = on_quit_callback
 
@@ -58,7 +62,7 @@ class LoginForm:
             or self.config.data["server_url"]
         )
         self.config.data["server_url"] = LoginForm.remove_trailing_slash(
-            server_url.strip()
+            trim_edges(server_url)
         )
 
         self.config.data["cipher_enabled"] = LoginForm.str_to_bool(
@@ -135,18 +139,6 @@ class LoginForm:
             or LoginForm.bool_to_str(self.config.data["save_password"])
         )
         self._save_preference("save_password")
-
-        use_keyring = LoginForm.str_to_bool(
-            input(
-                f"Use OS credential storage [{LoginForm.bool_to_str(self.config.data['use_keyring'])}]: "
-            ) or LoginForm.bool_to_str(self.config.data["use_keyring"])
-        )
-        if not self.config.save_preferences({"use_keyring": use_keyring}):
-            CustomDialog(
-                "Unable to save the credential storage preference. Existing saved data has been preserved. "
-                "Check that the DATA file location is writable.",
-                msg_type="error",
-            ).mainloop()
 
         # Validate max_clipboard_size_local_limit_bytes
         while True:

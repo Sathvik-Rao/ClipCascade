@@ -1,0 +1,16 @@
+# Findings the image scan may skip. Read by scripts/trivy-scan.sh.
+#
+# Each entry is one advisory ID followed by exp:YYYY-MM-DD, its review date, with
+# the reason in comment lines directly above it. After that date Trivy reports
+# the finding again and scripts/check-trivyignore.py fails, so an exception
+# cannot outlive its review. Remove an entry as soon as the fix ships.
+
+# Spring Framework 6.2.x XsltView: SSRF and code execution, but only in an
+# application that renders through XsltView. The server has no XSLT views or
+# .xsl templates. The open-source fix exists only in Spring Framework 7.0.9
+# (Spring Boot 4); revisit with that upgrade.
+CVE-2026-47884 exp:2027-03-01
+# Spring Framework 6.2.x: stream corruption when Server-Sent Events are used
+# with view fragments. The server sends no Server-Sent Events. Same fix line
+# as above.
+CVE-2026-47890 exp:2027-03-01

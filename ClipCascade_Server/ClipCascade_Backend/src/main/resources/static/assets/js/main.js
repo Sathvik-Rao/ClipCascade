@@ -48,6 +48,21 @@ const SELECTORS = {
   editUserNewUsername: "#edit-user-new-username",
   editUserNewPassword: "#edit-user-new-password",
   editUserEnabled: "#edit-user-enabled",
+
+  // Modals: Change Password
+  changePasswordModal: "#change-password-modal",
+  changePasswordForm: "#change-password-form",
+  changePasswordCurrent: "#change-password-current",
+  changePasswordNew: "#change-password-new",
+  changePasswordConfirm: "#change-password-confirm",
+  changePasswordError: "#change-password-error",
+  changePasswordClose: "#change-password-close",
+  changeUsernameModal: "#change-username-modal",
+  changeUsernameForm: "#change-username-form",
+  changeUsernameNew: "#change-username-new",
+  changeUsernameCurrent: "#change-username-current",
+  changeUsernameError: "#change-username-error",
+  changeUsernameClose: "#change-username-close",
 };
 
 const ENDPOINTS = {
@@ -252,6 +267,16 @@ function initEventHandlers() {
 
   // Add User Modal form submission
   $(SELECTORS.addUserForm).submit(onAddUserSubmit);
+
+  // Change Password modal
+  $(SELECTORS.changePasswordForm).submit(onChangePasswordSubmit);
+  $(SELECTORS.changePasswordClose).click(hideChangePasswordModal);
+
+  // Change Username modal
+  $(SELECTORS.changeUsernameForm).submit(onChangeUsernameSubmit);
+  $(SELECTORS.changeUsernameClose).click(hideChangeUsernameModal);
+  $("#add-user-modal-close").click(hideAddUserModal);
+  $("#edit-user-modal-close").click(hideEditUserModal);
 
   // Edit User Modal form submission
   $(SELECTORS.editUserForm).submit(onEditUserSubmit);
@@ -507,6 +532,28 @@ function hideAddUserModal() {
 }
 function hideEditUserModal() {
   hideModal(SELECTORS.editUserModal);
+}
+function hideChangePasswordModal() {
+  hideModal(SELECTORS.changePasswordModal);
+  $(SELECTORS.changePasswordForm)[0]?.reset();
+  $(SELECTORS.changePasswordError).hide().text("");
+}
+function showChangePasswordModal() {
+  $(SELECTORS.changePasswordForm)[0]?.reset();
+  $(SELECTORS.changePasswordError).hide().text("");
+  showModal(SELECTORS.changePasswordModal);
+  $(SELECTORS.changePasswordCurrent).trigger("focus");
+}
+function hideChangeUsernameModal() {
+  hideModal(SELECTORS.changeUsernameModal);
+  $(SELECTORS.changeUsernameForm)[0]?.reset();
+  $(SELECTORS.changeUsernameError).hide().text("");
+}
+function showChangeUsernameModal() {
+  $(SELECTORS.changeUsernameForm)[0]?.reset();
+  $(SELECTORS.changeUsernameError).hide().text("");
+  showModal(SELECTORS.changeUsernameModal);
+  $(SELECTORS.changeUsernameNew).trigger("focus");
 }
 function validateUsername(username) {
   return (
@@ -1220,29 +1267,39 @@ function displayIncomingMessage(message) {
   const type = message.type || "text";
 
   const encodedText = base64EncodeUnicode(payload);
-  const escapedPayload = escapeHtml(payload);
-  const escapedType = escapeHtml(type);
+  let metadataText = "";
 
-  let metadataHtml = "";
   if (message.metadata) {
     const metadataStr = JSON.stringify(message.metadata);
-    metadataHtml = `, metadata:${escapeHtml(metadataStr)}`;
+    metadataText = `, metadata:${metadataStr}`;
   }
 
-  const row = $(`
-          <tr>
-            <td>{payload:${escapedPayload}, type:${escapedType}${metadataHtml}}</td>
-            <td>
-              <div class="button-container">
-                <button class="btn btn-primary download-btn"
-                        onclick="downloadFile('${filename}', '${encodedText}', this)">Download</button>
-                <button class="btn btn-default copy-btn"
-                        onclick="copyToClipboard('${escapedPayload}')">Copy</button>
-              </div>
-              <div class="download-status" role="status" aria-live="polite"></div>
-            </td>
-          </tr>
-        `);
+  const row = $("<tr></tr>");
+  row.append($("<td></td>").text(`{payload:${payload}, type:${type}${metadataText}}`));
+
+  const buttonContainer = $("<div></div>").addClass("button-container");
+  buttonContainer.append(
+    $("<button></button>")
+      .addClass("btn btn-primary download-btn")
+      .text("Download")
+      .on("click", function () {
+        downloadFile(filename, encodedText, this);
+      })
+  );
+  buttonContainer.append(
+    $("<button></button>")
+      .addClass("btn btn-default copy-btn")
+      .text("Copy")
+      .on("click", () => copyToClipboard(payload))
+  );
+
+  const actions = $("<td></td>").append(buttonContainer);
+  actions.append(
+    $("<div></div>")
+      .addClass("download-status")
+      .attr({ role: "status", "aria-live": "polite" })
+  );
+  row.append(actions);
   $(SELECTORS.conversationBody).append(row);
 }
 
@@ -1250,10 +1307,42 @@ function displayIncomingMessage(message) {
             ===========  HEADER LINK HANDLERS  =====
             ----------------------------------------- */
 function onChangeUsernameClick() {
+  showChangeUsernameModal();
+}
+
+function showChangeUsernameError(message) {
+  $(SELECTORS.changeUsernameError).text(message).show();
+}
+
+/*
+ * The username is part of the sign-in credential (docs/LOGIN_FORMAT_2.md), so
+ * a rename needs the password: the server checks the credential for the
+ * current name and stores the one for the new name.
+ */
+async function onChangeUsernameSubmit(event) {
+  event.preventDefault();
+
   const oldUsername = $(SELECTORS.user).text();
-  const newUsername = prompt("Enter your new username:");
+  const newUsername = $(SELECTORS.changeUsernameNew).val() || "";
+  const password = $(SELECTORS.changeUsernameCurrent).val() || "";
+
   if (!validateUsername(newUsername)) {
-    alert("Username cannot be empty or start/end with whitespace.");
+    showChangeUsernameError("Username cannot be empty or start/end with whitespace.");
+    return;
+  }
+  if (!password) {
+    showChangeUsernameError("Your password is required.");
+    return;
+  }
+
+  let currentPassword;
+  let newPassword;
+  try {
+    currentPassword = await ClipCascadeLogin.deriveLoginCredential(oldUsername, password);
+    newPassword = await ClipCascadeLogin.deriveLoginCredential(newUsername, password);
+  } catch (error) {
+    console.error("Failed to prepare the password:", error);
+    showChangeUsernameError("This browser could not prepare the password. Try again.");
     return;
   }
 
@@ -1261,8 +1350,9 @@ function onChangeUsernameClick() {
     url: ENDPOINTS.adminUpdateUsername,
     method: "PUT",
     contentType: "application/json",
-    data: JSON.stringify({ oldUsername, newUsername }),
+    data: JSON.stringify({ oldUsername, newUsername, currentPassword, newPassword }),
     success: () => {
+      hideChangeUsernameModal();
       alert(
         "Username updated successfully. You will be logged out from all devices."
       );
@@ -1270,7 +1360,9 @@ function onChangeUsernameClick() {
     },
     error: (err) => {
       console.error("Failed to update username:", err);
-      alert("Error: Unable to update your username.");
+      showChangeUsernameError(
+        (err && err.responseText) || "Unable to update your username."
+      );
     },
   });
 }
@@ -1289,25 +1381,68 @@ async function showDefaultPasswordWarning() {
 }
 
 function onChangePasswordClick() {
-  const newPassword = prompt("Enter your new password:");
-  if (newPassword === null) return;
-  if (!newPassword) {
-    alert("Password cannot be empty.");
+  showChangePasswordModal();
+}
+
+function showChangePasswordError(message) {
+  $(SELECTORS.changePasswordError).text(message).show();
+}
+
+async function onChangePasswordSubmit(event) {
+  event.preventDefault();
+
+  const currentPassword = $(SELECTORS.changePasswordCurrent).val() || "";
+  const newPassword = $(SELECTORS.changePasswordNew).val() || "";
+  const confirmPassword = $(SELECTORS.changePasswordConfirm).val() || "";
+
+  if (!currentPassword) {
+    showChangePasswordError("Current password is required.");
     return;
   }
-  const hashedPassword = sha3_512(newPassword);
+  if (!newPassword) {
+    showChangePasswordError("New password cannot be empty.");
+    return;
+  }
+  if (newPassword.length < 12) {
+    showChangePasswordError("Password must be at least 12 characters long.");
+    return;
+  }
+  if (newPassword !== confirmPassword) {
+    showChangePasswordError("New password and confirmation do not match.");
+    return;
+  }
+
+  // Sign-in format 2 (docs/LOGIN_FORMAT_2.md): credentials, not passwords.
+  const username = $(SELECTORS.user).text();
+  let hashedCurrentPassword;
+  let hashedNewPassword;
+  try {
+    hashedCurrentPassword = await ClipCascadeLogin.deriveLoginCredential(username, currentPassword);
+    hashedNewPassword = await ClipCascadeLogin.deriveLoginCredential(username, newPassword);
+  } catch (error) {
+    console.error("Failed to prepare the password:", error);
+    showChangePasswordError("This browser could not prepare the password. Try again.");
+    return;
+  }
 
   $.ajax({
     url: ENDPOINTS.updatePassword,
     type: "PUT",
     contentType: "application/json",
-    data: JSON.stringify({ newPassword: hashedPassword }),
+    data: JSON.stringify({
+      currentPassword: hashedCurrentPassword,
+      newPassword: hashedNewPassword,
+    }),
     success: (res) => {
-      alert(res);
+      hideChangePasswordModal();
+      alert(`${res}. Please sign in again.`);
       window.location.href = "/login?expired";
     },
     error: (err) => {
-      alert("Failed to update password");
+      const msg =
+        (err && err.responseText) ||
+        "Failed to update password. Check current password and try again.";
+      showChangePasswordError(msg);
       console.error(err);
     },
   });
@@ -1630,7 +1765,7 @@ function logoutUserFromAllDevices(username, successCallback) {
 }
 
 // Add User Modal
-function onAddUserSubmit(e) {
+async function onAddUserSubmit(e) {
   e.preventDefault();
 
   const username = $(SELECTORS.addUsernameInput).val();
@@ -1641,7 +1776,15 @@ function onAddUserSubmit(e) {
 
   const rawPassword = $(SELECTORS.addPasswordInput).val();
   const enabled = $(SELECTORS.addEnabledSelect).val() === "true";
-  const hashedPassword = sha3_512(rawPassword);
+  let hashedPassword;
+  try {
+    // Sign-in format 2 (docs/LOGIN_FORMAT_2.md): the credential, not the password.
+    hashedPassword = await ClipCascadeLogin.deriveLoginCredential(username, rawPassword);
+  } catch (error) {
+    console.error("Failed to prepare the password:", error);
+    alert("This browser could not prepare the password. Try again.");
+    return;
+  }
 
   const payload = { username, password: hashedPassword, role: "USER", enabled };
 
@@ -1673,27 +1816,53 @@ function showEditUserModal(user) {
   showModal(SELECTORS.editUserModal);
 }
 
-function onEditUserSubmit(e) {
+/*
+ * The username is part of the sign-in credential (docs/LOGIN_FORMAT_2.md):
+ * a new password is stored for the username it will be used with, and a
+ * rename always comes with a new password.
+ */
+async function onEditUserSubmit(e) {
   e.preventDefault();
 
   const newUsername = $(SELECTORS.editUserNewUsername).val();
   const oldUsername = $(SELECTORS.editUserOldUsername).val();
   const rawNewPassword = $(SELECTORS.editUserNewPassword).val();
   const enabled = $(SELECTORS.editUserEnabled).val() === "true";
+  const renaming = validateUsername(newUsername);
+
+  if (renaming && !rawNewPassword) {
+    alert(
+      "Renaming a user needs a new password as well: the password is tied to the username."
+    );
+    return;
+  }
+
+  let newCredential = null;
+  if (rawNewPassword) {
+    try {
+      newCredential = await ClipCascadeLogin.deriveLoginCredential(
+        renaming ? newUsername : oldUsername,
+        rawNewPassword
+      );
+    } catch (error) {
+      console.error("Failed to prepare the password:", error);
+      alert("This browser could not prepare the password. Try again.");
+      return;
+    }
+  }
 
   // 1) Log off any existing sessions
   logoutUserFromAllDevices(oldUsername, () => {
-    // 2) Update user password if provided
+    // 2) Update user password if provided (a rename stores it in step 4)
     let passwordUpdatePromise = Promise.resolve();
-    if (rawNewPassword) {
-      const hashedPassword = sha3_512(rawNewPassword);
+    if (newCredential && !renaming) {
       passwordUpdatePromise = $.ajax({
         url: ENDPOINTS.adminUpdateUserPassword,
         method: "PUT",
         contentType: "application/json",
         data: JSON.stringify({
           username: oldUsername,
-          newPassword: hashedPassword,
+          newPassword: newCredential,
         }),
       });
     }
@@ -1712,8 +1881,8 @@ function onEditUserSubmit(e) {
         });
       })
       .then(() => {
-        // 4) Update the username if provided
-        if (validateUsername(newUsername)) {
+        // 4) Update the username if provided, with the password for the new name
+        if (renaming) {
           return $.ajax({
             url: ENDPOINTS.adminUpdateUsername,
             method: "PUT",
@@ -1721,6 +1890,7 @@ function onEditUserSubmit(e) {
             data: JSON.stringify({
               oldUsername,
               newUsername,
+              newPassword: newCredential,
             }),
           });
         }

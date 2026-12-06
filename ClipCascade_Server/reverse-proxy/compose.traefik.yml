@@ -1,4 +1,8 @@
 services:
+  # Trust this proxy's own address and nothing else.
+  clipcascade:
+    environment:
+      CC_TRUSTED_PROXY_CIDRS: ${CC_TRUSTED_PROXY_CIDRS:-${CC_PROXY_IP:-10.207.119.2}/32}
   traefik:
     image: traefik:v3.6
     restart: unless-stopped
@@ -24,8 +28,10 @@ services:
       - traefik_certs:/letsencrypt
     # The file provider needs no Docker socket or public dashboard.
     networks:
-      - backend
-      - edge
+      # A fixed address, so the server can trust exactly this proxy.
+      backend:
+        ipv4_address: ${CC_PROXY_IP:-10.207.119.2}
+      edge: {}
 
 networks:
   edge:

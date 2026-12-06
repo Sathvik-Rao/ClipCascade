@@ -1,25 +1,26 @@
 services:
   clipcascade:
-    image: sathvikrao/clipcascade:latest
+    image: ${CLIPCASCADE_IMAGE:?Set a pinned ClipCascade image tag or digest}
     container_name: clipcascade
     depends_on:
       - postgresdb
     ports:
-      - 8080:8080
+      - "${CC_BIND_ADDRESS:-127.0.0.1}:8080:8080"
     restart: always
     volumes:
-      - ./logs:/logs
+      - clipcascade_logs:/logs
     networks:
       - internal_network
     environment:
-      # CC_ALLOWED_ORIGINS: https://clipcascade.example.com
+      CC_ALLOWED_ORIGINS: ${CC_ALLOWED_ORIGINS:-http://localhost:8080}
+      CC_INITIAL_ADMIN_PASSWORD: ${CC_INITIAL_ADMIN_PASSWORD:?Set a strong initial admin password}
       CC_P2P_ENABLED: true
       CC_P2P_STUN_URL: stun:stun.l.google.com:19302
       CC_SIGNUP_ENABLED: true
       CC_CAPTCHA_DIFFICULTY_PERCENT: 80
       CC_MAX_USER_ACCOUNTS: -1
       CC_ACCOUNT_PURGE_TIMEOUT_SECONDS: 63115200
-      CC_SESSION_TIMEOUT: 525960m
+      CC_SESSION_TIMEOUT: 1440m
       CC_SESSION_PERSISTENCE_ENABLED: true
       CC_PORT: 8080
       CC_SERVER_LOGGING_LEVEL: INFO
@@ -33,7 +34,7 @@ services:
       CC_BFA_TRACKER_CACHE_DISK_PERCENTAGE: 40
       CC_SERVER_DB_URL: jdbc:postgresql://postgresdb:5432/clipcascade
       CC_SERVER_DB_USERNAME: clipcascade # Should match PostgreSQL credentials 
-      CC_SERVER_DB_PASSWORD: NcKME70uZ4EDOOm # Should match PostgreSQL credentials 
+      CC_SERVER_DB_PASSWORD: ${POSTGRES_PASSWORD:?Set PostgreSQL password}
       CC_SERVER_DB_DRIVER: org.postgresql.Driver
       CC_SERVER_DB_HIBERNATE_DIALECT: org.hibernate.dialect.PostgreSQLDialect
       CC_SERVER_LOG_HISTORY_MAX_DAYS: 30
@@ -41,16 +42,21 @@ services:
       CC_LOG_BRUTE_FORCE_TRACKER_ENABLED: true
       CC_MAX_WS_CONNECTIONS_PER_USER: 10
       CC_MAX_WS_GLOBAL_CONNECTIONS: -1
+      # Reverse proxy only. Both are empty unless set in .env, which trusts no
+      # proxy: forwarding headers are ignored and the socket peer is the client.
+      # See .env.example before setting CC_TRUSTED_PROXY_CIDRS.
+      CC_TRUSTED_PROXY_CIDRS: ${CC_TRUSTED_PROXY_CIDRS:-}
+      CC_FORWARDED_HEADER: ${CC_FORWARDED_HEADER:-}
 
   postgresdb:
-    # This volume layout uses PostgreSQL 17. Keep the existing database major
-    # version on upgrades until you have migrated its data.
-    image: postgres:17
+    # Upstream's volume layout targets PostgreSQL 17. Keep the existing
+    # database major version on upgrades until you have migrated its data.
+    image: ${POSTGRES_IMAGE:?Set a pinned PostgreSQL image tag or digest}
     container_name: postgresdb
     restart: always
     environment:
       POSTGRES_USER: clipcascade
-      POSTGRES_PASSWORD: NcKME70uZ4EDOOm
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set PostgreSQL password}
       POSTGRES_DB: clipcascade
     networks:
       - internal_network
@@ -59,6 +65,7 @@ services:
 
 volumes:
   cc_users:
+  clipcascade_logs:
 
 
 networks:

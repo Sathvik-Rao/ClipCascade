@@ -1,4 +1,9 @@
 # Only for Nginx/Caddy/etc. running directly on the same host, outside Docker.
+#
+# No proxy is trusted until you set CC_TRUSTED_PROXY_CIDRS in .env. A proxy on
+# the host reaches the published loopback port through the backend network's
+# gateway, 10.207.119.1 with the default subnet, so that address as a /32 is the
+# value to set. See README.md.
 services:
   clipcascade:
     ports:

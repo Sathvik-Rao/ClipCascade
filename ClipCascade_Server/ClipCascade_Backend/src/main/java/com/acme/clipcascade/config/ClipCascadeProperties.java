@@ -1,7 +1,14 @@
 package com.acme.clipcascade.config;
 
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
+
+import com.acme.clipcascade.utils.IpAddressResolver;
+
+import jakarta.annotation.PostConstruct;
 
 @Configuration
 public class ClipCascadeProperties {
@@ -21,8 +28,8 @@ public class ClipCascadeProperties {
     @Value("${CC_MAX_MESSAGE_SIZE_IN_BYTES:0}")
     private long maxMessageSizeInBytes;
 
-    // Allowed origins for WebSocket connections (default: all origins '*')
-    @Value("${CC_ALLOWED_ORIGINS:*}")
+    // Allowed origins for WebSocket connections
+    @Value("${CC_ALLOWED_ORIGINS:http://localhost:8080}")
     private String allowedOrigins;
 
     // Flag to enable or disable signup form (default: false)
@@ -188,13 +195,13 @@ public class ClipCascadeProperties {
     private String serverDbUsername;
 
     /*
-     * Server database host (default: QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky)
+     * Server database password.
      * note: Ensure configuration is included in the application.properties file as
      * well.
      * 
      * <file password> and <user password> are for h2 file database
      */
-    @Value("${CC_SERVER_DB_PASSWORD:QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky}")
+    @Value("${CC_SERVER_DB_PASSWORD:}")
     private String serverDbPassword;
 
     /*
@@ -231,11 +238,11 @@ public class ClipCascadeProperties {
     private int port;
 
     /*
-     * Server Session timeout (default: 525960m)
+     * Server Session timeout (default: 1440m)
      * note: Ensure configuration is included in the application.properties file as
      * well.
      */
-    @Value("${CC_SESSION_TIMEOUT:525960m}")
+    @Value("${CC_SESSION_TIMEOUT:1440m}")
     private String sessionTimeout;
 
     @Value("${app.session.persistence.enabled:false}")
@@ -280,13 +287,228 @@ public class ClipCascadeProperties {
     @Value("${CC_DONATIONS_ENABLED:false}")
     private boolean donationsEnabled;
 
+    @Value("${CC_INITIAL_ADMIN_USERNAME:admin}")
+    private String initialAdminUsername;
+
+    @Value("${CC_INITIAL_ADMIN_PASSWORD:}")
+    private String initialAdminPassword;
+
+    @Value("${CC_UPDATE_CHECK_ENABLED:true}")
+    private boolean updateCheckEnabled;
+
+    /*
+     * Reverse proxies whose X-Forwarded-For entries are trusted, as a
+     * comma-separated list of addresses or CIDRs (default: none, so forwarding
+     * headers are ignored and the socket peer is the client address).
+     */
+    @Value("${CC_TRUSTED_PROXY_CIDRS:}")
+    private String trustedProxyCidrs;
+
+    /*
+     * The forwarding header read from a trusted proxy (default: X-Forwarded-For)
+     */
+    @Value("${CC_FORWARDED_HEADER:}")
+    private String forwardedHeader;
+
+    /**
+     * Makes every DataSource wait for this class, so the checks below run
+     * before the first database connection. H2 creates its file on that
+     * connection, after which a new database could no longer be told apart
+     * from an existing one.
+     */
+    @Bean
+    static BeanFactoryPostProcessor databaseWaitsForStartupChecks() {
+        return beanFactory -> {
+            for (String name : beanFactory.getBeanNamesForType(javax.sql.DataSource.class, true, false)) {
+                BeanDefinition definition = beanFactory.getBeanDefinition(name);
+                String[] existing = definition.getDependsOn();
+                String[] dependsOn = existing == null ? new String[1]
+                        : java.util.Arrays.copyOf(existing, existing.length + 1);
+                dependsOn[dependsOn.length - 1] = "clipCascadeProperties";
+                definition.setDependsOn(dependsOn);
+            }
+        };
+    }
+
+    @PostConstruct
+    void applyProxySettings() {
+        IpAddressResolver.configure(trustedProxyCidrs, forwardedHeader);
+    }
+
+    @PostConstruct
+    void validateRequiredSecrets() {
+        if (isH2FileDatabase()) {
+            String problem = serverDbPasswordProblem();
+            if (problem != null) {
+                throw new IllegalStateException(problem);
+            }
+        }
+        if (isWildcardOrigin()) {
+            throw new IllegalStateException(
+                    "CC_ALLOWED_ORIGINS=* is not supported. A wildcard origin lets any website "
+                            + "open an authenticated WebSocket to this server using the visitor's "
+                            + "session cookie and read their clipboard. Set exact origins instead, "
+                            + "comma separated, e.g. "
+                            + "CC_ALLOWED_ORIGINS=http://10.0.0.5:8080,https://host.example.ts.net");
+        }
+    }
+
+    /**
+     * A wildcard is rejected outright rather than narrowed, because it is
+     * applied verbatim to both WebSocket endpoints and cannot be made safe
+     * while credentials are in play.
+     */
+    private boolean isWildcardOrigin() {
+        if (allowedOrigins == null) {
+            return false;
+        }
+        return java.util.Arrays.stream(allowedOrigins.split(","))
+                .map(String::trim)
+                .anyMatch(origin -> "*".equals(origin));
+    }
+
+    /**
+     * The password upstream ClipCascade shipped as its built-in default. It is
+     * public, so it protects nothing; it is accepted only to open a database
+     * that an upstream server already created with it.
+     */
+    static final String UPSTREAM_DEFAULT_DB_PASSWORD = "QjuGlhE3uwylBBANMkX1 o2MdEoFgbU5XkFvTftky";
+
+    // Values copied from documentation or an example file rather than chosen.
+    private static final java.util.Set<String> PLACEHOLDER_PASSWORDS = java.util.Set.of(
+            "changeme", "change-me", "change_me", "example", "placeholder");
+
+    private static final String DB_PASSWORD_HOW_TO = " Set CC_SERVER_DB_PASSWORD to two passwords"
+            + " of your own separated by one space, the file password first and the user password"
+            + " second, for example two separate outputs of 'openssl rand -hex 24'. To open an"
+            + " existing database, use exactly the value it was created with.";
+
+    /**
+     * Why the configured H2 password cannot be used, or null when it can.
+     *
+     * A non-blank check alone let the placeholders from the example files
+     * through, and a one-word value only failed later inside H2 with an
+     * unhelpful message.
+     */
+    private String serverDbPasswordProblem() {
+        String password = serverDbPassword;
+        if (password == null || password.isBlank()) {
+            return "CC_SERVER_DB_PASSWORD is not set, and an H2 file database needs one."
+                    + DB_PASSWORD_HOW_TO;
+        }
+
+        java.util.List<String> parts;
+        if (isH2CipherEnabled()) {
+            // H2 splits at the first space: file password, then user password.
+            int space = password.indexOf(' ');
+            if (space <= 0 || password.substring(space + 1).isBlank()) {
+                return "CC_SERVER_DB_PASSWORD must hold two passwords separated by one space,"
+                        + " because the database URL uses CIPHER=AES; it holds "
+                        + (space < 0 ? "only one value." : "an empty file or user password.")
+                        + DB_PASSWORD_HOW_TO;
+            }
+            parts = java.util.List.of(password.substring(0, space), password.substring(space + 1));
+        } else {
+            parts = java.util.List.of(password);
+        }
+
+        if (isPlaceholderPassword(password) || parts.stream().anyMatch(ClipCascadeProperties::isPlaceholderPassword)) {
+            return "CC_SERVER_DB_PASSWORD still holds a placeholder from the documentation or an"
+                    + " example file, not a password." + DB_PASSWORD_HOW_TO;
+        }
+
+        if (UPSTREAM_DEFAULT_DB_PASSWORD.equals(password) && !h2DatabaseFileExists()) {
+            return "CC_SERVER_DB_PASSWORD is the default password that upstream ClipCascade shipped."
+                    + " It is public, so it is accepted only to open a database that already exists,"
+                    + " and no database file was found for " + databaseFileDescription() + "."
+                    + " For a new installation choose your own passwords. When migrating, mount the"
+                    + " existing database at that path and make it readable by this server's user"
+                    + " (uid 10001 in the container image)." + DB_PASSWORD_HOW_TO;
+        }
+        return null;
+    }
+
+    private static boolean isPlaceholderPassword(String value) {
+        String candidate = value.trim().toLowerCase(java.util.Locale.ROOT);
+        return (candidate.startsWith("<") && candidate.endsWith(">"))
+                || candidate.startsWith("replace-")
+                || candidate.startsWith("replace_")
+                || PLACEHOLDER_PASSWORDS.contains(candidate);
+    }
+
+    private boolean isH2CipherEnabled() {
+        String url = serverDbUrl == null ? "" : serverDbUrl.toLowerCase(java.util.Locale.ROOT);
+        return url.contains(";cipher=");
+    }
+
+    /**
+     * The file H2 keeps this database in, or null when the URL does not name a
+     * plain local file (a remote H2 server, an archive, a custom file system).
+     */
+    private java.io.File h2DatabaseFile() {
+        String location = serverDbUrl == null ? "" : serverDbUrl.trim();
+        if (location.length() < "jdbc:h2:".length()) {
+            return null;
+        }
+        location = location.substring("jdbc:h2:".length());
+        int settings = location.indexOf(';');
+        if (settings >= 0) {
+            location = location.substring(0, settings);
+        }
+        if (location.regionMatches(true, 0, "file:", 0, 5)) {
+            location = location.substring(5);
+        } else if (location.matches("(?i)[a-z][a-z0-9+.-]+:.*")) {
+            // tcp:, ssl:, zip:, nio: and the like. A single letter is a Windows drive.
+            return null;
+        }
+        if (location.isEmpty()) {
+            return null;
+        }
+        if (location.startsWith("~")) {
+            location = System.getProperty("user.home") + location.substring(1);
+        }
+        return new java.io.File(location + ".mv.db");
+    }
+
+    // When the file cannot be located, an existing database cannot be shown,
+    // so the public default stays refused.
+    private boolean h2DatabaseFileExists() {
+        java.io.File file = h2DatabaseFile();
+        return file != null && file.isFile();
+    }
+
+    private String databaseFileDescription() {
+        java.io.File file = h2DatabaseFile();
+        return file == null ? "the configured CC_SERVER_DB_URL"
+                : file.toPath().toAbsolutePath().normalize().toString();
+    }
+
+    /**
+     * True for any on-disk H2 database.
+     *
+     * Detected by exclusion rather than by matching "jdbc:h2:file:": H2 also
+     * accepts jdbc:h2:~/x, jdbc:h2:./x and jdbc:h2:/abs, which are equally
+     * persistent. A prefix match let those boot with an empty password — and
+     * since the shipped URL carries CIPHER=AES, an empty password also means
+     * the file is not meaningfully encrypted.
+     */
+    private boolean isH2FileDatabase() {
+        String url = serverDbUrl == null ? "" : serverDbUrl.trim().toLowerCase();
+        String driver = serverDbDriver == null ? "" : serverDbDriver.trim().toLowerCase();
+        if (!driver.contains("h2") || !url.startsWith("jdbc:h2:")) {
+            return false;
+        }
+        // In-memory databases are ephemeral and used by the test suite.
+        return !url.startsWith("jdbc:h2:mem:");
+    }
+
     /*
      * Maximum number of P2P signaling messages a single WebSocket session can
      * send per second. Values <= 0 disable the limiter (default: -1, disabled
      * to preserve existing behavior).
      * Supported only in P2P mode.
      */
-    @Value("${CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC:-1}")
+    @Value("${CC_P2P_SIGNALING_RATE_LIMIT_PER_SEC:50}")
     private int p2pSignalingRateLimitPerSec;
 
     // CAPTCHA difficulty: 0 (easiest) to 100 (hardest). Default: 100.
@@ -321,6 +543,21 @@ public class ClipCascadeProperties {
 
     public String getAllowedOrigins() {
         return allowedOrigins;
+    }
+
+    public String[] getAllowedOriginsArray() {
+        if (allowedOrigins == null || allowedOrigins.isBlank()) {
+            return new String[] { "http://localhost:8080" };
+        }
+
+        // Defence in depth: validateRequiredSecrets() already fails startup on a
+        // wildcard, but this method is also reachable from tests and any future
+        // caller that builds the properties directly.
+        return java.util.Arrays.stream(allowedOrigins.split(","))
+                .map(String::trim)
+                .filter(origin -> !origin.isBlank())
+                .filter(origin -> !"*".equals(origin))
+                .toArray(String[]::new);
     }
 
     public boolean isSignupEnabled() {
@@ -479,6 +716,26 @@ public class ClipCascadeProperties {
         return donationsEnabled;
     }
 
+    public String getInitialAdminUsername() {
+        return initialAdminUsername;
+    }
+
+    public String getInitialAdminPassword() {
+        return initialAdminPassword;
+    }
+
+    public boolean isInitialAdminPasswordConfigured() {
+        return initialAdminPassword != null && !initialAdminPassword.isBlank();
+    }
+
+    public boolean isUpdateCheckEnabled() {
+        return updateCheckEnabled;
+    }
+
+    public boolean getUpdateCheckEnabled() {
+        return updateCheckEnabled;
+    }
+
     public int getP2pSignalingRateLimitPerSec() {
         return p2pSignalingRateLimitPerSec;
     }
@@ -528,6 +785,7 @@ public class ClipCascadeProperties {
                 ",\n p2pStunUrl='" + getP2pStunUrl() + "'" +
                 ",\n maxWsGlobalConnections='" + getMaxWsGlobalConnections() + "'" +
                 ",\n maxWsConnectionsPerUser='" + getMaxWsConnectionsPerUser() + "'" +
+                ",\n updateCheckEnabled='" + isUpdateCheckEnabled() + "'" +
                 ",\n p2pSignalingRateLimitPerSec='" + getP2pSignalingRateLimitPerSec() + "'" +
                 ",\n captchaDifficultyPercent='" + getCaptchaDifficultyPercent() + "'" +
                 "\n}";

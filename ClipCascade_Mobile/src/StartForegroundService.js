@@ -8,7 +8,6 @@ import notifee, { AndroidImportance } from '@notifee/react-native';
 import { Client } from '@stomp/stompjs';
 import * as encoding from 'text-encoding'; //do not remove this (polyfills for TextEncoder/TextDecoder stompjs)
 import { xxHash32 } from 'js-xxhash';
-import AesGcmCrypto from 'react-native-aes-gcm-crypto';
 import { Buffer } from 'buffer';
 import {
   RTCPeerConnection,
@@ -16,27 +15,61 @@ import {
   RTCSessionDescription,
 } from 'react-native-webrtc';
 import {discoverServer} from './ServerDiscovery';
+import {createSessionRecovery, loginWithSavedCredentials} from './SessionRecovery';
 import {checkForUpdates} from './UpdateChecker';
 import {downloadDirectoryLabel} from './DownloadDirectory';
+import {CAPTURE_ACTION_ID} from './NotificationEvents';
 import {webSocketErrorMessage, webSocketCloseMessage} from './WebSocketStatus';
 import {isClipboardSyncEnabled} from './DevicePreferences';
-import {readClipboardStream, readClipboardBytes, fileUris, encodeFiles, deliverPendingShare} from './FileTransfer';
+import {readClipboardBytes, fileUris, encodeFiles, deliverPendingShare} from './FileTransfer';
+import {assertInboundFileBatch, planReceivedFileNames} from './ReceivedFiles';
 import {acquireServiceRun, serviceRun} from './ServiceLifecycle';
 import {deactivateStompClient} from './StompShutdown';
 import {StompSocket} from './StompSocket';
+import {validateWebSocketUrl} from './networkPolicy';
 import * as binary from './BinaryProtocol';
-import {RelayRecipients} from './RelayRecipients';
 import {normalizeReceiveLimit, receiveLimitHeader, allowsContentSize, metadataContentSize,
-  receiveCapabilityMessage, readReceiveCapability, base64ContentSize} from './TransferLimits';
+  receiveCapabilityMessage, readReceiveCapability, base64ContentSize,
+  allowsP2PFragmentCount} from './TransferLimits';
 import {fragmentClipboard, yieldClipboardEvents, ClipboardJobs, ClipboardSuperseded,
   isClipboardSuperseded, sendSharedClipboardFragments, acceptsClipboardFragment,
-  ClipboardRevisionGate, ClipboardEchoes, encryptedClipboardEchoKey, serializeClipboardMessages,
+  ClipboardRevisionGate, serializeClipboardMessages,
   acceptClipboardObservation} from './ClipboardPreparation';
 
 import {
   getDataFromAsyncStorage,
   getMultipleDataFromAsyncStorage,
+  SECRET_KEYS,
+  setSecret,
 } from './AsyncStorageManagement';
+import {
+  ReplayCache,
+  wrapOutbound,
+  unwrapInbound,
+  ensureDeviceId,
+  buildTransportFrame,
+  extractTransportEnvelope,
+  extractP2PEnvelope,
+  classifyStompClipboardFrame,
+  classifyDataChannelMessage,
+  isSelfOriginatedRejection,
+  isValidFragmentMetadata,
+  isValidPeerId,
+  isClockSkewRejection,
+  floorSendCounter,
+  noteIssuedCounter,
+  CLOCK_SKEW_NOTICE,
+  MAX_RECEIVING_FRAGMENTS,
+} from './protocolV2';
+
+// Clipboard data travels only as JSON carrying a protocol v2 envelope. The CCB1
+// binary transport is neither advertised nor accepted: its content is not
+// wrapped in a v2 envelope, so it would bypass replay protection and metadata
+// binding. Relay recipient updates are only needed to plan CCB1 sends, so this
+// client does not request them either.
+const P2S_CONNECT_HEADERS = Object.freeze({
+  'x-clipcascade-no-self-echo': 'true',
+});
 
 function cleanupClipboardListeners() {
   DeviceEventEmitter.removeAllListeners('SHARE_AVAILABLE');
@@ -44,6 +77,7 @@ function cleanupClipboardListeners() {
   DeviceEventEmitter.removeAllListeners('SHARED_IMAGE');
   DeviceEventEmitter.removeAllListeners('SHARED_FILES');
   DeviceEventEmitter.removeAllListeners('onClipboardChange');
+  DeviceEventEmitter.removeAllListeners('CAPTURE_CLIPBOARD_NOW');
 }
 
 module.exports = async (inputData = null) => {
@@ -106,6 +140,119 @@ module.exports = async (inputData = null) => {
       signal.addEventListener('abort', finish);
       if (signal.aborted) finish();
     });
+    // Protocol v2 state lives for the whole service run, so replay protection
+    // survives transport reconnects and the send counter never goes backwards.
+    const replayCache = new ReplayCache();
+    const protocolStore = {device_id: '', send_counter: 0};
+    let protocolStoreLoaded = false;
+    const loadProtocolStore = async () => {
+      if (protocolStoreLoaded) return;
+      protocolStore.device_id = (await getDataFromAsyncStorage('device_id')) || '';
+      protocolStore.send_counter = Number(await getDataFromAsyncStorage('send_counter')) || 0;
+      // A lost or restored counter must not restart below what peers have seen.
+      floorSendCounter(protocolStore);
+      const storedId = protocolStore.device_id;
+      ensureDeviceId(protocolStore);
+      if (protocolStore.device_id !== storedId) {
+        await setDataInAsyncStorage('device_id', protocolStore.device_id);
+      }
+      protocolStoreLoaded = true;
+    };
+    // Each envelope consumes a counter; persist it before the envelope leaves.
+    const wrapClipboard = async (payload, type, cipherEnabled) => {
+      const envelope = await wrapOutbound({
+        payload: String(payload),
+        type,
+        cipherEnabled,
+        hashedPassword: await getDataFromAsyncStorage('hashed_password'),
+        store: protocolStore,
+      });
+      noteIssuedCounter(envelope.counter);
+      await setDataInAsyncStorage('send_counter', String(protocolStore.send_counter));
+      return envelope;
+    };
+    // receivedAt is when the message (or its first P2P fragment) arrived, so
+    // queueing, reassembly and decryption time do not count as clock skew.
+    const unwrapClipboard = async (envelope, cipherEnabled, receivedAt) => unwrapInbound({
+      body: envelope,
+      cipherEnabled,
+      hashedPassword: await getDataFromAsyncStorage('hashed_password'),
+      replayCache,
+      localDeviceId: protocolStore.device_id,
+      receivedAt: Number.isSafeInteger(receivedAt) ? receivedAt : Date.now(),
+      // Explicit: never inherit this from anywhere.
+      allowLegacyV1: false,
+    });
+    // Every skew rejection is logged; the user is told once per service run,
+    // because a wrong clock otherwise looks like sync silently not working.
+    let clockSkewNotified = false;
+    const reportClockSkew = async () => {
+      console.warn('Clipboard update rejected: timestamp outside the 10-minute clock skew window');
+      if (clockSkewNotified) return;
+      clockSkewNotified = true;
+      try {
+        await notifee.displayNotification({
+          id: 'ClipCascade_Clock_Skew_Notification_Id',
+          title: 'Clipboard update rejected',
+          body: CLOCK_SKEW_NOTICE,
+          android: {
+            channelId: 'ClipCascade_Connection_Status',
+            smallIcon: 'ic_small_icon',
+            pressAction: {id: 'default', launchActivity: 'default'},
+          },
+        });
+      } catch (notificationError) {
+        console.warn('Could not show clock skew notification', notificationError);
+      }
+    };
+    // What a background sign-in saves. Secrets (the new session's CSRF token)
+    // go to the keychain, where the app reads them first; the run store is
+    // plaintext and would leave the app logging out with the old token.
+    const saveRecoveredSetting = async (key, value) => {
+      if (!SECRET_KEYS.has(key)) {
+        await setDataInAsyncStorage(key, value);
+        return;
+      }
+      if (run.isOwner()) {
+        await setSecret(key, value);
+      }
+    };
+    // A dead session is repaired with the saved credentials, paced by a
+    // backoff that lasts for the whole run, not one reconnect.
+    const sessionRecovery = createSessionRecovery({
+      wait: delay => waitForRetry(delay),
+      login: async () =>
+        loginWithSavedCredentials({
+          serverUrl: await getDataFromAsyncStorage('server_url'),
+          fetchRequest: fetch,
+          signal: serviceController.signal,
+          readSetting: getDataFromAsyncStorage,
+          saveSetting: saveRecoveredSetting,
+        }),
+    });
+    // Without usable credentials there is nothing to retry: say so once, stop
+    // sync, and let the app show its login form.
+    const signOut = async message => {
+      await setDataInAsyncStorage('wsStatusMessage', '❌ ' + message);
+      await setDataInAsyncStorage('session_expired', message);
+      try {
+        await notifee.displayNotification({
+          id: 'ClipCascade_Signed_Out_Notification_Id',
+          title: 'ClipCascade is signed out',
+          body: message,
+          android: {
+            channelId: 'ClipCascade_Connection_Status',
+            smallIcon: 'ic_small_icon',
+            pressAction: {id: 'default', launchActivity: 'default'},
+          },
+        });
+      } catch (notificationError) {
+        console.warn('Could not show signed-out notification', notificationError);
+      }
+      // Sync is switched off, so nothing restarts the service into the same
+      // dead session.
+      bridge.requestServiceRunStopSync(runId, true);
+    };
     let clipboardStarted = false;
     const stopClipboard = async () => {
       if (clipboardStarted) {
@@ -115,6 +262,7 @@ module.exports = async (inputData = null) => {
     };
     const runTransport = async () => {
       let cleanupTransport = async () => {};
+      let stopCaptureTriggers = () => {};
       try {
         if (!run.isCurrent()) return false;
         let restarting = false;
@@ -127,15 +275,16 @@ module.exports = async (inputData = null) => {
           (await getDataFromAsyncStorage('ssl_ca_bundle')) || '',
         );
         if (!run.isCurrent()) return false;
+        await loadProtocolStore();
+        if (!run.isCurrent()) return false;
         if (!clipboardStarted) {
-          // Request native log access while monitoring is being started, before
-          // network discovery can delay it. Transport changes reuse this reader.
+          // Primary-clip changes only; there is no log reader or overlay.
+          // Transport changes reuse this listener.
           ClipboardListener.startListening();
           clipboardStarted = true;
         }
         const clipboardJobs = new ClipboardJobs(() => NativeBridgeModule.cancelClipboardReadsSync());
         const clipboardRevisions = new ClipboardRevisionGate();
-        const sentEchoes = new ClipboardEchoes();
         let localClipboardEpoch = 0;
         let cancelIncoming = () => {};
         const checkClipboardJob = generation => {
@@ -193,9 +342,26 @@ module.exports = async (inputData = null) => {
               for (const key of ['server_mode', 'websocket_url', 'stun_url', 'maxsize']) {
                 await setDataInAsyncStorage(key, next[key]);
               }
+              sessionRecovery.reset();
               return next;
             } catch (error) {
               if (!run.isCurrent() || serviceController.signal.aborted || transportStopped) return null;
+              if (error.sessionExpired) {
+                if (!sessionRecovery.failed()) {
+                  await setDataInAsyncStorage('wsStatusMessage', '⏳ Session expired; signing in again…');
+                }
+                const recovery = await sessionRecovery.attempt();
+                if (!run.isCurrent() || serviceController.signal.aborted || transportStopped) return null;
+                if (recovery.outcome === 'signedOut') {
+                  await signOut(recovery.message);
+                  return null;
+                }
+                if (recovery.outcome === 'retry') {
+                  await setDataInAsyncStorage('wsStatusMessage', '❌ Session expired; signing in again failed: ' + recovery.message + '; retrying…');
+                }
+                // Ask the server again: a second expiry waits for the backoff.
+                continue;
+              }
               await setDataInAsyncStorage('wsStatusMessage', '❌ ' + error.message + '; retrying…');
               await waitForRetry();
             }
@@ -226,94 +392,12 @@ module.exports = async (inputData = null) => {
         const localReceiveLimit = normalizeReceiveLimit(Number(maxClipboardLimitStr) === 0 ? null : maxClipboardLimitStr);
         const max_clipboard_size_local_limit_bytes = localReceiveLimit ?? -1;
 
-        // encrption
-        const encrypt = async (plainText, onEncrypted = () => {}) => {
-          try {
-            const encryptedData = await AesGcmCrypto.encrypt(
-              plainText,
-              false,
-              await getDataFromAsyncStorage('hashed_password'),
-            );
-            const envelope = {
-              nonce: Buffer.from(encryptedData.iv, 'hex').toString('base64'),
-              ciphertext: encryptedData.content,
-              tag: Buffer.from(encryptedData.tag, 'hex').toString('base64'),
-            };
-            onEncrypted(envelope);
-            return JSON.stringify(envelope);
-          } catch (e) {
-            throw new Error('Failed to encrypt: ' + e);
-          }
-        };
-
-        // decryption
-        const decrypt = async encryptedData => {
-          try {
-            const plainText = await AesGcmCrypto.decrypt(
-              encryptedData['ciphertext'],
-              await getDataFromAsyncStorage('hashed_password'),
-              Buffer.from(encryptedData['nonce'], 'base64').toString('hex'),
-              Buffer.from(encryptedData['tag'], 'base64').toString('hex'),
-              false,
-            );
-            return plainText;
-          } catch (e) {
-            throw new Error('Failed to decrypt: ' + e);
-          }
-        };
-
-        // The installed AES library's binary API requires whole-payload Base64.
-        // Use a bounded, file-backed native cipher for CCB1 instead.
-        const cryptBinary = async (raw, decrypting, nonce = new Uint8Array(0), tag = new Uint8Array(0)) => {
-          const generation = clipboardJobs.generation;
-          const checkCurrent = () => checkClipboardJob(generation);
-          checkCurrent();
-          const id = await NativeBridgeModule.beginClipboardCipher(
-            await getDataFromAsyncStorage('hashed_password'), decrypting, Array.from(nonce), Array.from(tag));
-          try {
-            for (let offset = 0; offset < raw.length; offset += 32768) {
-              checkCurrent();
-              await NativeBridgeModule.appendClipboardCipher(id, binary.toBase64(raw.subarray(offset, offset + 32768)));
-              await yieldClipboardEvents();
-            }
-            checkCurrent();
-            const envelope = await NativeBridgeModule.finishClipboardCipher(id);
-            const content = await readClipboardStream(envelope.id, NativeBridgeModule, checkCurrent);
-            checkCurrent();
-            return decrypting ? content : binary.concat([new Uint8Array([binary.fromBase64(envelope.nonce).length]),
-              binary.fromBase64(envelope.nonce), binary.fromBase64(envelope.tag), content]);
-          } catch (error) {
-            checkCurrent();
-            throw error;
-          } finally {
-            await NativeBridgeModule.abortClipboardCipher(id);
-          }
-        };
-        const encryptBinary = raw => cryptBinary(raw, false);
-        const decryptBinary = raw => {
-          const n = raw[0];
-          if (!Number.isInteger(n) || n < 8 || n > 32 || raw.length < 1 + n + 16) throw new Error('Invalid encrypted binary payload');
-          return cryptBinary(raw.subarray(1 + n + 16), true, raw.subarray(1, 1 + n), raw.subarray(1 + n, 1 + n + 16));
-        };
-        const decodeBinary = async message => {
-          if (message.encrypted !== (cipher_enabled === 'true')) throw new Error('Encryption settings differ between devices');
-          return binary.decodeContent(message.payload, message.type,
-            message.encrypted ? decryptBinary : null, localReceiveLimit, true);
-        };
-        let relayRecipientCache = new RelayRecipients();
-        const relayRecipients = async () => {
-          const cached = relayRecipientCache.get();
-          if (cached) return cached;
-          const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 3000);
-          try {
-            const response = await fetch(server_url.replace(/\/+$/, '') + '/clipbinary/recipients',
-              {credentials: 'include', signal: controller.signal, headers: {Accept: 'application/json'}});
-            const fallback = response.ok ? binary.recipients(await response.json()) : null;
-            return relayRecipientCache.get() || fallback;
-          } catch (_) { return null; }
-          finally { clearTimeout(timer); }
-        };
+        // All clipboard crypto goes through wrapClipboard/unwrapClipboard
+        // (protocolV2.js), which bind the metadata into the ciphertext and
+        // enforce replay protection. There is deliberately no bare AES helper
+        // and no CCB1 binary path here: either would let a caller reintroduce
+        // a payload that bypasses those checks.
+        const cipherEnabled = cipher_enabled === 'true';
 
         // hash clipboard content
         const hashCB = async (input, kind = 'text') => {
@@ -481,9 +565,41 @@ module.exports = async (inputData = null) => {
           return false;
         };
 
-        //clipboard monitor
+        //clipboard monitor (primary-clip changes only; no READ_LOGS/overlay)
         const clipboardListener = new NativeEventEmitter(ClipboardListener);
-        // start clipboard listening
+        // Explicit tile / notification capture. The native read emits an
+        // ordinary clipboard observation, handled by the listener below.
+        const triggerCaptureNow = track(async () => {
+          try {
+            if (ClipboardListener.captureNow) {
+              ClipboardListener.captureNow();
+            }
+          } catch (e) {
+            await setDataInAsyncStorage('wsStatusMessage', '❌ Capture Error: ' + e);
+          }
+        });
+        // A Quick Settings tile request is buffered natively, because the
+        // tile can be tapped before JavaScript or the connection is ready.
+        // It is collected here: on the event when everything is already up,
+        // otherwise by the poll loop once a connection is ready.
+        const deliverPendingCapture = track(async () => {
+          const pending = NativeBridgeModule.takePendingCaptureSync(isShareTransportReady());
+          if (pending === 'capture') {
+            await triggerCaptureNow();
+          } else if (pending === 'expired') {
+            await setDataInAsyncStorage(
+              'wsStatusMessage',
+              '❌ Clipboard not shared: no connection was ready in time. Tap the tile again when connected.',
+            );
+          }
+        });
+        // The notification's "Share clipboard now" action arrives the same
+        // way (see NotificationEvents.js).
+        DeviceEventEmitter.addListener('CAPTURE_CLIPBOARD_NOW', deliverPendingCapture);
+        stopCaptureTriggers = () => {
+          stopCaptureTriggers = () => {};
+          DeviceEventEmitter.removeAllListeners('CAPTURE_CLIPBOARD_NOW');
+        };
         // clipboard listener callback
         const clipboardOnChange = clipboardListener.addListener(
           'onClipboardChange',
@@ -568,6 +684,9 @@ module.exports = async (inputData = null) => {
         };
 
         if (server_mode === 'P2S') {
+          // Each STOMP connection gets its own epoch, so a frame delivered for
+          // a connection that has since closed is never processed.
+          let connectionEpoch = 0;
           // websocket stomp client
           stompClient = new Client({
             brokerURL: websocket_url,
@@ -575,10 +694,12 @@ module.exports = async (inputData = null) => {
               stompSocket = new StompSocket(websocket_url, NativeBridgeModule, DeviceEventEmitter);
               return stompSocket;
             },
-            connectHeaders: {'x-clipcascade-recipient-updates': '1', 'x-clipcascade-binary': 'ccb1', 'x-clipcascade-no-self-echo': 'true',
-              'x-clipcascade-receive-limit': receiveLimitHeader(localReceiveLimit)},
+            connectHeaders: {
+              ...P2S_CONNECT_HEADERS,
+              'x-clipcascade-receive-limit': receiveLimitHeader(localReceiveLimit),
+            },
             beforeConnect: async () => {
-              relayRecipientCache.reset();
+              connectionEpoch++;
               if (!(await track(prepareReconnect)()) && stompClient) {
                 // Do not await deactivate inside beforeConnect: it can wait on
                 // this very connection attempt. The poll loop completes cleanup.
@@ -594,83 +715,94 @@ module.exports = async (inputData = null) => {
             forceBinaryWSFrames: false,
             // appendMissingNULLonIncoming: true, // https://stomp-js.github.io/api-docs/latest/classes/Client.html#appendMissingNULLonIncoming
             onConnect: track(async () => {
-              const recipientCache = relayRecipientCache = new RelayRecipients();
+              const epoch = ++connectionEpoch;
               await setDataInAsyncStorage('wsStatusMessage', '✅ Connected');
 
               // Subscribe to a topic
-              const receiveClipboardMessage = track(serializeClipboardMessages(async (message, parsedBody) => {
+              const receiveClipboardMessage = track(serializeClipboardMessages(async (body, receivedAt) => {
                 let generation = clipboardJobs.generation;
                 try {
                   if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
                     return;
                   }
 
-                  if (message && (message.isBinaryBody || message.body)) {
-                    const isBinary = message.headers?.['content-type']?.split(';')[0] === binary.CONTENT_TYPE;
-                    const body = isBinary ? binary.decodeFrame(message.binaryBody) : parsedBody;
-                    if (!allowsContentSize(localReceiveLimit, metadataContentSize(body.metadata))) {
-                      await setDataInAsyncStorage('wsStatusMessage', '⚠️ Incoming clipboard ignored: original content exceeds the local size limit.');
+                  // The relay's metadata is unauthenticated; it may only make
+                  // the receiver drop a frame early, never accept one.
+                  if (!allowsContentSize(localReceiveLimit, metadataContentSize(body.metadata))) {
+                    await setDataInAsyncStorage('wsStatusMessage', '⚠️ Incoming clipboard ignored: original content exceeds the local size limit.');
+                    return;
+                  }
+
+                  // The server relays {payload, type, metadata} and the v2
+                  // envelope travels inside payload. Only the type bound in
+                  // the envelope is used; the relayed outer type is ignored.
+                  let cb;
+                  let type_;
+                  try {
+                    const unwrapped = await unwrapClipboard(
+                      extractTransportEnvelope(body),
+                      cipherEnabled,
+                      receivedAt,
+                    );
+                    cb = unwrapped.payload;
+                    type_ = unwrapped.type;
+                  } catch (error) {
+                    // A relay that ignores no-self-echo returns our own frame.
+                    if (isSelfOriginatedRejection(error)) return;
+                    if (isClockSkewRejection(error)) {
+                      await reportClockSkew();
+                      await setDataInAsyncStorage('wsStatusMessage', '⚠️ ' + CLOCK_SKEW_NOTICE);
                       return;
                     }
-                    let cb = isBinary ? body.payload : String(body.payload);
-                    const type_ = body.type ?? 'text';
-
-                    //decrypt
-                    if (isBinary) {
-                      cb = await decodeBinary(body);
-                    } else if (cipher_enabled === 'true') {
-                      try {
-                        const envelope = JSON.parse(cb);
-                        if (sentEchoes.consume(encryptedClipboardEchoKey(type_, envelope))) return;
-                        cb = await decrypt(envelope);
-                      } catch (error) {
-                        throw new Error(
-                          `Encryption must be enabled on all devices if enabled. JSON parsing failed: ${error.message}`,
-                        );
-                      }
-                    }
-
-                    // hash clipboard content
-                    const hcb = await hashCB(cb, type_);
-                    checkClipboardJob(generation);
-                    if (await newCB(hcb)) {
-                      generation = clipboardJobs.cancel();
-                      await clearFiles();
-                      checkClipboardJob(generation);
-                      await clearShareFailure(generation);
-                      checkClipboardJob(generation);
-                      previous_clipboard_content_hash = hcb;
-
-                      // validate clipboard size
-                      if (await validateClipboardSize(cb, type_, 'Inbound')) {
-                        if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
-                          return;
-                        }
-                        checkClipboardJob(generation);
-                        await NativeBridgeModule.discardPendingShare();
-                        checkClipboardJob(generation);
-                        // set clipboard content
-                        if (type_ === 'text') {
-                          await NativeBridgeModule.copyTextToClipboard(cb);
-                        } else if (type_ === 'image') {
-                          block_image_once = true;
-                          await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                            binary.legacyContent(cb, type_),
-                          );
-                        } else if (type_ === 'files') {
-                          await showFilesDownloadNotification(cb);
-                          checkClipboardJob(generation);
-
-                          files_in_memory = cb;
-                          await setDataInAsyncStorage(
-                            'filesAvailableToDownload',
-                            'true',
-                          );
-                        }
-                      }
-                    }
-                    await clearShareFailure(generation);
+                    throw new Error(
+                      `Inbound message rejected: ${error.message}`,
+                    );
                   }
+
+                  // A file list is checked for shape and file count first.
+                  // Names are made safe when the files are saved.
+                  if (type_ === 'files') assertInboundFileBatch(cb);
+                  // Measured from the encoded payload: oversized content is
+                  // rejected before hashing decodes it.
+                  if (!(await validateClipboardSize(cb, type_, 'Inbound'))) return;
+
+                  // hash clipboard content
+                  const hcb = await hashCB(cb, type_);
+                  checkClipboardJob(generation);
+                  if (await newCB(hcb)) {
+                    generation = clipboardJobs.cancel();
+                    await clearFiles();
+                    checkClipboardJob(generation);
+                    await clearShareFailure(generation);
+                    checkClipboardJob(generation);
+                    previous_clipboard_content_hash = hcb;
+
+                    if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
+                      return;
+                    }
+                    checkClipboardJob(generation);
+                    await NativeBridgeModule.discardPendingShare();
+                    checkClipboardJob(generation);
+                    // set clipboard content
+                    if (type_ === 'text') {
+                      await NativeBridgeModule.copyTextToClipboard(cb);
+                    } else if (type_ === 'image') {
+                      block_image_once = true;
+                      await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
+                        binary.legacyContent(cb, type_),
+                      );
+                    } else if (type_ === 'files') {
+                      await showFilesDownloadNotification(cb);
+                      checkClipboardJob(generation);
+
+                      files_in_memory = cb;
+                      await setDataInAsyncStorage(
+                        'filesAvailableToDownload',
+                        'true',
+                      );
+                    }
+                  }
+                  await clearShareFailure(generation);
                 } catch (e) {
                   if (isClipboardSuperseded(e)) return;
                   await setDataInAsyncStorage(
@@ -680,16 +812,18 @@ module.exports = async (inputData = null) => {
                 }
               }, () => localClipboardEpoch));
               stompClient.subscribe(SUBSCRIPTION_DESTINATION, track(message => {
-                if (recipientCache !== relayRecipientCache || !stompClient?.connected) return;
-                // Membership controls bypass clipboard serialization and receive preferences.
-                let parsedBody;
-                if (message.headers?.['content-type']?.split(';')[0] !== binary.CONTENT_TYPE) {
-                  try {
-                    parsedBody = JSON.parse(message.body);
-                    if (recipientCache.accept(parsedBody)) return;
-                  } catch (_) { return; }
+                if (epoch !== connectionEpoch || !stompClient?.connected) return;
+                // Classified before anything is decrypted or applied. Relay
+                // controls and binary frames never reach the clipboard path.
+                const frame = classifyStompClipboardFrame(message);
+                if (frame.kind === 'binary') {
+                  return setDataInAsyncStorage(
+                    'wsStatusMessage',
+                    '⚠️ Ignored a binary clipboard frame: this client accepts only protocol v2 JSON.',
+                  );
                 }
-                return receiveClipboardMessage(message, parsedBody);
+                if (frame.kind !== 'clipboard') return;
+                return receiveClipboardMessage(frame.body, Date.now());
               }));
 
               if (enable_websocket_status_notification === 'true') {
@@ -706,7 +840,7 @@ module.exports = async (inputData = null) => {
               }
             }),
             onDisconnect: track(async () => {
-              relayRecipientCache.reset();
+              connectionEpoch++;
               block_image_once = false;
               await setDataInAsyncStorage('wsStatusMessage', 'Disconnected');
             }),
@@ -725,7 +859,7 @@ module.exports = async (inputData = null) => {
               );
             }),
             onWebSocketClose: track(async event => {
-              relayRecipientCache.reset();
+              connectionEpoch++;
               block_image_once = false;
               await setDataInAsyncStorage(
                 'wsStatusMessage',
@@ -780,9 +914,7 @@ module.exports = async (inputData = null) => {
                 let contentSizeBytes = await measureClipboardContent(clipContent, type_, 'Outbound');
                 if (await validateClipboardSize(clipContent, type_, 'Outbound', contentSizeBytes)) {
                   checkCurrent();
-                  const plan = await relayRecipients();
-                  checkCurrent();
-                  // Load original bytes once for this recipient snapshot.
+                  // Load original bytes once.
                   if (type_ === 'image' || type_ === 'files') {
                     clipContent = await loadClipboardAttachment(clipContent, type_, generation, size => { contentSizeBytes = size; });
                   }
@@ -793,54 +925,31 @@ module.exports = async (inputData = null) => {
                   checkCurrent();
                   // clipboard content hash
                   const hcb = await hashCB(clipContent, type_);
-                  // Legacy servers still echo. Plaintext hashes cannot tell
-                  // an echo apart from another device's genuine resend.
-                  let echoKey = null;
                   checkCurrent();
                   if (await newCB(hcb)) {
                     if (block_image_once) {
                       block_image_once = false;
                     } else {
-
                       checkCurrent();
-                      const encrypted = cipher_enabled === 'true';
-                      const messages = [];
-                      if (plan?.binary.length) {
-                        try {
-                          const raw = await binary.encodeContent(clipContent, type_, encrypted ? encryptBinary : null, undefined, checkCurrent);
-                          checkCurrent();
-                          messages.push({destination: '/app/clipbinary',
-                            headers: {'content-type': binary.CONTENT_TYPE, 'x-clipcascade-recipients': plan.binary.join(',')},
-                            binaryBody: binary.encodeFrame(raw, type_, {contentSizeBytes}, encrypted)});
-                        } catch (error) {
-                          if (error.message !== 'Binary header too large') throw error;
-                          plan.legacy.push(...plan.binary);
-                          plan.binary = [];
-                        }
-                      }
-                      if (!plan || plan.legacy.length) {
-                        let prepared = binary.legacyContent(clipContent, type_);
-                        if (encrypted) prepared = await encrypt(prepared, envelope => { echoKey = encryptedClipboardEchoKey(type_, envelope); });
-                        messages.push({destination: SEND_DESTINATION,
-                          headers: plan ? {'x-clipcascade-recipients': plan.legacy.join(',')} : {},
-                          body: JSON.stringify({payload: String(prepared), type: type_, metadata: {contentSizeBytes}})});
-                      }
+                      const prepared = binary.legacyContent(clipContent, type_);
+                      clipContent = null;
+                      const envelope = await wrapClipboard(prepared, type_, cipherEnabled);
+                      checkCurrent();
                       await setDataInAsyncStorage('wsStatusMessage', '✅ Connected');
-                      for (const message of messages) {
-                        checkCurrent();
-                        if (!(await isClipboardSyncEnabled('send_clipboard'))) return true;
-                        if (!run.isCurrent() || transportStopped) return false;
-                        if (message.body && echoKey !== null) sentEchoes.remember(echoKey);
-                        try { stompClient.publish(message); }
-                        catch (error) {
-                          if (message.body && echoKey !== null) sentEchoes.consume(echoKey);
-                          throw error;
-                        }
-                        await socket.flush();
-                      }
-                      // A frame already submitted can still be echoed by an
-                      // older server, even if newer clipboard work supersedes
-                      // us while the transport drains. Keep its nonce tracked.
+                      if (!(await isClipboardSyncEnabled('send_clipboard'))) return true;
+                      if (!run.isCurrent() || transportStopped) return false;
+                      checkCurrent();
+                      // The server relays only {payload, type, metadata}, so
+                      // the envelope travels nested inside payload or it does
+                      // not arrive at all. contentSizeBytes is a relay hint for
+                      // receive limits; receivers re-check the decoded size.
+                      stompClient.publish({
+                        destination: SEND_DESTINATION,
+                        body: JSON.stringify({
+                          ...buildTransportFrame(envelope, type_),
+                          metadata: {contentSizeBytes},
+                        }),
+                      });
                       await socket.flush();
                       checkCurrent();
                       previous_clipboard_content_hash = hcb;
@@ -858,7 +967,6 @@ module.exports = async (inputData = null) => {
 
           // stop events and connection P2S
           stopServicesP2S = async () => {
-            relayRecipientCache.reset();
             transportStopped = true;
             clipboardJobs.cancel();
             cancelIncoming();
@@ -901,8 +1009,11 @@ module.exports = async (inputData = null) => {
           // p2p variables
           let myPeerId = null; // Your assigned peer ID from server
           let peers = new Set(); // Current set of known peer IDs in the "room"
-          let peerConnections = {}; // Map: peerId -> RTCPeerConnection
-          let dataChannels = {};
+          // Peer tables are keyed by server-supplied peer IDs. Null-prototype
+          // objects keep an ID such as "__proto__" or "constructor" an ordinary key.
+          const peerTable = () => Object.create(null);
+          let peerConnections = peerTable(); // Map: peerId -> RTCPeerConnection
+          let dataChannels = peerTable();
           const peerReceiveLimits = new Map(); // Map: peerId -> original-content byte limit (null means unlimited)
           isShareTransportReady = () => run.isCurrent() && Object.values(dataChannels).some(channel => channel.readyState === 'open');
           let liveConnectionsCount = 0; // Track open DataChannels
@@ -910,11 +1021,11 @@ module.exports = async (inputData = null) => {
           let p2pShuttingDown = false;
           let signalingStopped = false;
           let signalingReconnectTimer = null;
-          const peerOpChains = {};
-          const peerRetryAttempts = {};
-          const peerConnectionDeadlines = {};
+          const peerOpChains = peerTable();
+          const peerRetryAttempts = peerTable();
+          const peerConnectionDeadlines = peerTable();
           const pendingIce = new WeakMap();
-          const dataChannelHeartbeatTimers = {};
+          const dataChannelHeartbeatTimers = peerTable();
           const P2P_DC_KEEPALIVE_JSON = receiveCapabilityMessage(localReceiveLimit);
 
           // Fragment variables
@@ -925,7 +1036,10 @@ module.exports = async (inputData = null) => {
             discardedFragments.set(id, true);
             if (discardedFragments.size > 1024) discardedFragments.delete(discardedFragments.keys().next().value);
           };
-          let receivingFragments = {}; // Map: fragmentId -> array of strings (ordered)
+          // Null-prototype: keys come straight off the wire, so a plain object
+          // would let a peer address Object.prototype (e.g. id "__proto__") and
+          // write properties every other object then inherits.
+          let receivingFragments = Object.create(null); // fragmentId -> reassembly entry
           let sendingFragmentStats = null;
           let receivingFragmentStats = null;
 
@@ -955,7 +1069,7 @@ module.exports = async (inputData = null) => {
 
           const clearReceiving = () => {
             Object.keys(receivingFragments).forEach(discardFragment);
-            receivingFragments = {};
+            receivingFragments = Object.create(null);
             receivingFragmentStats = null;
           };
           cancelIncoming = () => {
@@ -1062,7 +1176,7 @@ module.exports = async (inputData = null) => {
                   }
                 }
               }
-              dataChannels = {};
+              dataChannels = peerTable();
 
               for (const [, pc] of Object.entries(peerConnections)) {
                 if (pc) {
@@ -1076,7 +1190,7 @@ module.exports = async (inputData = null) => {
                   }
                 }
               }
-              peerConnections = {};
+              peerConnections = peerTable();
 
               for (const id of Object.keys(peerRetryAttempts)) {
                 delete peerRetryAttempts[id];
@@ -1098,7 +1212,15 @@ module.exports = async (inputData = null) => {
           const initializeWebSocketSignalingClient = track(async () => {
             if (!signalingStopped && wsSignalingClient == null) {
               if (!(await prepareReconnect()) || !run.isCurrent() || signalingStopped) return;
-              const socket = new WebSocket(websocket_url);
+              // Checked again here, at the point of use, like the STOMP socket.
+              let signalingUrl;
+              try {
+                signalingUrl = validateWebSocketUrl(websocket_url);
+              } catch (error) {
+                await setDataInAsyncStorage('wsStatusMessage', '❌ ' + error.message);
+                return;
+              }
+              const socket = new WebSocket(signalingUrl);
               wsSignalingClient = socket;
               const current = () =>
                 run.isCurrent() && !signalingStopped && wsSignalingClient === socket;
@@ -1128,8 +1250,15 @@ module.exports = async (inputData = null) => {
                 if (!current()) return;
                 try {
                   const data = JSON.parse(event.data);
+                  if (['OFFER', 'ANSWER', 'ICE_CANDIDATE'].includes(data?.type) &&
+                      !isValidPeerId(data.fromPeerId)) {
+                    return;
+                  }
                   switch (data.type) {
                     case 'ASSIGNED_ID':
+                      if (!isValidPeerId(data.peerId)) {
+                        throw new Error('Signaling server assigned an invalid peer ID');
+                      }
                       if (myPeerId && myPeerId !== data.peerId) {
                         await cleanupPeerConnections();
                       }
@@ -1251,7 +1380,6 @@ module.exports = async (inputData = null) => {
                 checkCurrent();
                 const recipients = eligiblePeers();
                 const recipientIds = new Map(Object.entries(dataChannels).map(([peer, channel]) => [channel, peer]));
-                const binaryPeers = new Set(recipients.filter(channel => channel._ccBinary === true));
                 // Load original bytes once for this recipient snapshot.
                 if (type_ === 'image' || type_ === 'files') {
                   clipContent = await loadClipboardAttachment(clipContent, type_, generation, size => { contentSizeBytes = size; });
@@ -1279,53 +1407,38 @@ module.exports = async (inputData = null) => {
                     await resetReceivingFragments();
                     checkCurrent();
 
-                    let legacy = null;
-                    const getLegacy = () => {
-                      if (legacy === null) legacy = binary.legacyContent(clipContent, type_);
-                      return legacy;
-                    };
                     if (!recipients.length) return false;
-                    const encrypted = cipher_enabled === 'true';
-                    const groups = [];
-                    for (let useBinary of [false, true]) {
-                      const channels = recipients.filter(channel => binaryPeers.has(channel) === useBinary);
-                      if (!channels.length) continue;
-                      checkCurrent();
-                      let parts;
-                      let combinedRawPayloadSizeInBytes = 0;
-                      if (useBinary) {
-                        try {
-                          const raw = await binary.encodeContent(clipContent, type_, encrypted ? encryptBinary : null,
-                            size => { combinedRawPayloadSizeInBytes = size; }, checkCurrent);
-                          parts = binary.fragments(raw, FRAGMENT_SIZE);
-                        } catch (error) {
-                          if (error.message !== 'Binary header too large') throw error;
-                          parts = [];
-                        }
-                        if (!parts.length || parts.length > 65536) {
-                          useBinary = false;
-                          combinedRawPayloadSizeInBytes = Buffer.byteLength(getLegacy(), 'utf8');
-                          parts = await fragmentString(encrypted ? await encrypt(getLegacy()) : getLegacy(), FRAGMENT_SIZE, checkCurrent);
-                        }
-                      } else {
-                        combinedRawPayloadSizeInBytes = Buffer.byteLength(getLegacy(), 'utf8');
-                        const prepared = encrypted ? await encrypt(getLegacy()) : getLegacy();
-                        parts = await fragmentString(prepared, FRAGMENT_SIZE, checkCurrent);
-                      }
-                      groups.push({useBinary, channels, fragments: parts, combinedRawPayloadSizeInBytes});
-                    }
-                    checkCurrent();
+                    // One v2 envelope for every recipient: the whole envelope
+                    // is serialised and that wire string is fragmented, so
+                    // receivers reassemble and authenticate it as one unit.
+                    const prepared = binary.legacyContent(clipContent, type_);
+                    const combinedRawPayloadSizeInBytes = Buffer.byteLength(prepared, 'utf8');
                     clipContent = null;
+                    const envelope = await wrapClipboard(prepared, type_, cipherEnabled);
+                    checkCurrent();
+                    const wire = JSON.stringify(envelope);
+                    const parts = await fragmentString(wire, FRAGMENT_SIZE, checkCurrent);
+                    checkCurrent();
+                    if (parts.length > MAX_RECEIVING_FRAGMENTS) {
+                      p2pMsg = `⚠️ Clipboard not sent: ${parts.length} fragments exceeds the ${MAX_RECEIVING_FRAGMENTS}-fragment P2P limit.`;
+                      await p2pStatusMessageChanged();
+                      return true;
+                    }
                     const metadata = {
-                      id: await generateUuid(), contentSizeBytes,
+                      id: await generateUuid(),
+                      stream: true,
+                      contentSizeBytes,
+                      combinedRawPayloadSizeInBytes,
+                      wireSizeInBytes: Buffer.byteLength(wire, 'utf8'),
+                      isFragmented: parts.length > 1,
+                      index: 0,
+                      totalFragments: parts.length,
                     };
                     checkCurrent();
                     sendingFragmentId = metadata.id;
                     try {
-                      const results = await Promise.all(groups.map(group => sendSharedClipboardFragments(
-                        group.fragments, group.channels,
-                        {...metadata, combinedRawPayloadSizeInBytes: group.combinedRawPayloadSizeInBytes,
-                          isFragmented: group.fragments.length > 1, index: 0, totalFragments: group.fragments.length},
+                      const results = [await sendSharedClipboardFragments(
+                        parts, recipients, metadata,
                         type_, textEncoder,
                         () => {
                           checkCurrent();
@@ -1342,8 +1455,8 @@ module.exports = async (inputData = null) => {
                         },
                         channel => dataChannels[recipientIds.get(channel)] === channel
                           && allowsContentSize(peerReceiveLimits.get(recipientIds.get(channel)), contentSizeBytes),
-                        group.useBinary ? (part, meta) => binary.encodeFrame(part, type_, meta, encrypted) : null,
-                      )));
+                        (part, meta) => JSON.stringify({payload: part, type: type_, metadata: meta, v: envelope.v}),
+                      )];
                       const completed = results.reduce((sum, count) => sum + count, 0);
                       checkCurrent();
                       if (!completed) return false;
@@ -1434,14 +1547,23 @@ module.exports = async (inputData = null) => {
           };
 
           // receive clipboard content P2P
-          const onDataChannelMessage = async (messageJson, peerId) => {
+          const onDataChannelMessage = async (messageJson, peerId, arrivedAt = Date.now()) => {
             try {
-              const message = typeof messageJson === 'string' ? JSON.parse(messageJson) : binary.decodeFrame(messageJson);
-              const isBinary = message._cc_binary === true;
-              if (message && message._cc_keepalive === true) {
-                const channel = dataChannels[peerId];
-                if (channel) channel._ccBinary = message.capabilities?.version === 1
-                  && Array.isArray(message.capabilities.transferFormats) && message.capabilities.transferFormats.includes('ccb1');
+              // For a fragmented transfer this becomes the arrival time of the
+              // first fragment once the transfer is complete.
+              let receivedAt = arrivedAt;
+              // Only JSON text frames are accepted. A binary data channel
+              // message is a CCB1 frame, which carries no v2 envelope; this
+              // client never advertises CCB1, so it is refused, not decoded.
+              const frame = classifyDataChannelMessage(messageJson);
+              if (frame.kind === 'binary') {
+                p2pMsg = '⚠️ Ignored a binary P2P frame: this client accepts only protocol v2 JSON.';
+                await p2pStatusMessageChanged();
+                return;
+              }
+              if (frame.kind === 'invalid' || frame.kind === 'control') return;
+              const message = frame.message;
+              if (frame.kind === 'keepalive') {
                 readReceiveCapability(message, peerReceiveLimits, peerId);
                 return;
               }
@@ -1451,34 +1573,45 @@ module.exports = async (inputData = null) => {
                 return;
               }
 
-              let cb = isBinary ? message.payload : String(message.payload);
-              const type_ = message.type ?? 'text';
-              const metadata = message.metadata;
+              let cb = message.payload;
+              const frameType = message.type ?? 'text';
+              const metadata = message.metadata ?? null;
+              // Reject peer-supplied metadata before it indexes anything or
+              // sizes an allocation.
+              if (
+                typeof cb !== 'string' ||
+                (metadata != null && !isValidFragmentMetadata(metadata, cb, FRAGMENT_SIZE))
+              ) {
+                await resetReceivingFragments();
+                p2pMsg = '⚠️ Rejected invalid P2P fragment metadata';
+                await p2pStatusMessageChanged();
+                return;
+              }
               if (!acceptsClipboardFragment(metadata, receivingFragments, discardedFragments)) return;
               // Check if the payload exceeds the maximum size: first layer protection
-              // Legacy payload sizes include overhead. When original size is
-              // absent, defer to the decoded-content validation below.
               const announcedSize = metadataContentSize(metadata);
-              if (!allowsContentSize(localReceiveLimit, announcedSize)) {
+              const sizeLimitMessage = !allowsContentSize(localReceiveLimit, announcedSize)
+                ? `${announcedSize} bytes exceeds ${max_clipboard_size_local_limit_bytes} bytes`
+                : metadata != null && !allowsP2PFragmentCount(localReceiveLimit, metadata.totalFragments, FRAGMENT_SIZE)
+                  ? `${metadata.totalFragments} fragments cannot fit ${max_clipboard_size_local_limit_bytes} bytes`
+                  : null;
+              if (sizeLimitMessage != null) {
                 if (metadata?.id) {
                   delete receivingFragments[metadata.id];
                   discardFragment(metadata.id);
                 }
                 if (!Object.keys(receivingFragments).length) receivingFragmentStats = null;
-                p2pMsg = `⚠️ Content size limit exceeded: ${announcedSize} bytes exceeds ${max_clipboard_size_local_limit_bytes} bytes`;
+                p2pMsg = `⚠️ Content size limit exceeded: ${sizeLimitMessage}`;
                 await p2pStatusMessageChanged();
                 return;
               }
 
-              let generation = metadata && receivingFragments[metadata.id]?.generation;
-              if (metadata == null || (metadata.index === 0 && generation == null)) {
-                generation = clipboardJobs.cancel();
-                await resetSendingFragmentId();
-                checkClipboardJob(generation);
-                await clearFiles(true);
-              }
-              checkClipboardJob(generation);
-              await clearShareFailure(generation);
+              // Local state is cancelled or cleared only once the envelope is
+              // authenticated. Until then a transfer just remembers the
+              // generation it started in, so a newer local action supersedes it.
+              const hasEntry = id => Object.prototype.hasOwnProperty.call(receivingFragments, id);
+              let generation = metadata && hasEntry(metadata.id)
+                ? receivingFragments[metadata.id].generation : clipboardJobs.generation;
               checkClipboardJob(generation);
 
               // Fragmented message handling
@@ -1490,19 +1623,13 @@ module.exports = async (inputData = null) => {
                 await p2pStatusMessageChanged();
                 checkClipboardJob(generation);
 
-                if (metadata.id in receivingFragments) {
+                if (hasEntry(metadata.id)) {
                   const entry = receivingFragments[metadata.id];
-                  if (entry.peerId !== peerId || entry.fragments.length !== metadata.totalFragments || entry.type !== type_ || entry.binary !== isBinary || entry.encrypted !== message.encrypted) {
+                  if (entry.peerId !== peerId || entry.fragments.length !== metadata.totalFragments || entry.type !== frameType) {
                     await resetReceivingFragments();
                     return;
                   }
                   checkClipboardJob(entry.generation);
-                  if (isBinary) {
-                    if (metadata.index !== entry.nextIndex || metadata.contentSizeBytes !== entry.size
-                        || entry.bytes + cb.length > entry.size + 65536 + 64) throw new Error('Invalid binary fragment sequence or size');
-                    entry.nextIndex++;
-                    entry.bytes += cb.length;
-                  }
                   entry.fragments[metadata.index] = cb;
                   entry.lastReceivedAt = Date.now();
 
@@ -1511,7 +1638,8 @@ module.exports = async (inputData = null) => {
                     // Check if all fragments are present (none is empty)
                     if (entry.fragments.every(frag => frag !== '')) {
                       // Join them all together into one payload
-                      cb = isBinary ? binary.concat(entry.fragments) : entry.fragments.join('');
+                      cb = entry.fragments.join('');
+                      receivedAt = entry.firstReceivedAt;
                       discardFragment(metadata.id);
                       delete receivingFragments[metadata.id];
                     } else {
@@ -1530,9 +1658,9 @@ module.exports = async (inputData = null) => {
                   await resetReceivingFragments();
                   checkClipboardJob(generation);
                   receivingFragments[metadata.id] = {
+                    firstReceivedAt: arrivedAt,
                     lastReceivedAt: Date.now(),
-                    peerId, generation, type: type_, binary: isBinary, encrypted: message.encrypted,
-                    nextIndex: 1, bytes: cb.length, size: metadata.contentSizeBytes,
+                    peerId, generation, type: frameType,
                     fragments: Array(metadata.totalFragments).fill(''),
                   };
                   receivingFragments[metadata.id].fragments[metadata.index] = cb;
@@ -1541,56 +1669,73 @@ module.exports = async (inputData = null) => {
               }
 
               checkClipboardJob(generation);
-              await clearFiles();
-              checkClipboardJob(generation);
 
-              // decrypt
-              if (isBinary) {
-                cb = await decodeBinary({...message, payload: cb});
-              } else if (cipher_enabled === 'true') {
-                try {
-                  cb = await decrypt(JSON.parse(cb));
-                } catch (error) {
-                  throw new Error(
-                    `Encryption must be enabled on all devices if enabled. JSON parsing failed: ${error.message}`,
-                  );
+              // The reassembled wire must be a whole v2 envelope. Only the
+              // type bound inside it is authoritative, never the frame's.
+              let unwrapped;
+              try {
+                unwrapped = await unwrapClipboard(extractP2PEnvelope(cb), cipherEnabled, receivedAt);
+              } catch (error) {
+                if (isSelfOriginatedRejection(error)) return;
+                if (isClockSkewRejection(error)) {
+                  await reportClockSkew();
+                  await resetReceivingFragments();
+                  p2pMsg = '⚠️ ' + CLOCK_SKEW_NOTICE;
+                  await p2pStatusMessageChanged();
+                  return;
                 }
+                throw new Error(`Inbound P2P message rejected: ${error.message}`);
+              }
+              cb = unwrapped.payload;
+              const type_ = unwrapped.type;
+
+              checkClipboardJob(generation);
+              // A file list is checked for shape and file count first.
+              // Names are made safe when the files are saved.
+              if (type_ === 'files') assertInboundFileBatch(cb);
+              // Measured from the encoded payload: oversized content is
+              // rejected before hashing decodes it.
+              if (!(await validateClipboardSize(cb, type_, 'Inbound'))) {
+                if (!Object.keys(receivingFragments).length) receivingFragmentStats = null;
+                return;
               }
 
-              checkClipboardJob(generation);
               // hash clipboard content
               const hcb = await hashCB(cb, type_);
               checkClipboardJob(generation);
               if (await newCB(hcb)) {
+                generation = clipboardJobs.cancel();
+                await resetSendingFragmentId();
+                checkClipboardJob(generation);
+                await clearFiles();
+                checkClipboardJob(generation);
+                await clearShareFailure(generation);
+                checkClipboardJob(generation);
                 previous_clipboard_content_hash = hcb;
 
                 await resetReceivingFragments();
-                // validate clipboard size
-                if (await validateClipboardSize(cb, type_, 'Inbound')) {
-                  if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
-                    await resetReceivingFragments();
-                    return;
-                  }
-                  await NativeBridgeModule.discardPendingShare();
+                if (!(await isClipboardSyncEnabled('receive_clipboard'))) {
+                  return;
+                }
+                await NativeBridgeModule.discardPendingShare();
+                checkClipboardJob(generation);
+                // set clipboard content
+                if (type_ === 'text') {
+                  await NativeBridgeModule.copyTextToClipboard(cb);
+                } else if (type_ === 'image') {
+                  block_image_once = true;
+                  await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
+                    binary.legacyContent(cb, type_),
+                  );
+                } else if (type_ === 'files') {
+                  await showFilesDownloadNotification(cb);
                   checkClipboardJob(generation);
-                  // set clipboard content
-                  if (type_ === 'text') {
-                    await NativeBridgeModule.copyTextToClipboard(cb);
-                  } else if (type_ === 'image') {
-                    block_image_once = true;
-                    await NativeBridgeModule.copyBase64ImageToClipboardUsingCache(
-                      binary.legacyContent(cb, type_),
-                    );
-                  } else if (type_ === 'files') {
-                    await showFilesDownloadNotification(cb);
-                    checkClipboardJob(generation);
 
-                    files_in_memory = cb;
-                    await setDataInAsyncStorage(
-                      'filesAvailableToDownload',
-                      'true',
-                    );
-                  }
+                  files_in_memory = cb;
+                  await setDataInAsyncStorage(
+                    'filesAvailableToDownload',
+                    'true',
+                  );
                 }
               }
               await clearShareFailure(generation);
@@ -1607,11 +1752,12 @@ module.exports = async (inputData = null) => {
            * For each peer, create a PeerConnection if we don't have one yet.
            */
           const handlePeerList = async peerList => {
+            const validPeers = Array.isArray(peerList) ? peerList.filter(isValidPeerId) : [];
             if (!myPeerId) {
-              pendingPeerList = Array.isArray(peerList) ? [...peerList] : [];
+              pendingPeerList = validPeers;
               return;
             }
-            const updatedPeers = new Set(peerList);
+            const updatedPeers = new Set(validPeers);
             peers = updatedPeers;
             await removeStalePeers(updatedPeers);
 
@@ -1950,12 +2096,13 @@ module.exports = async (inputData = null) => {
               await syncLiveConnectionsCount();
             });
 
-            const receiveMessage = serializeClipboardMessages(async data => {
+            const receiveMessage = serializeClipboardMessages(async (data, arrivedAt) => {
               if (run.isCurrent() && !transportStopped && dataChannels[remotePeerId] === channel) {
-                await onDataChannelMessage(data, remotePeerId);
+                await onDataChannelMessage(data, remotePeerId, arrivedAt);
               }
             }, () => localClipboardEpoch);
-            channel.onmessage = track(e => receiveMessage(e.data));
+            // Stamped on arrival, before the message waits in the serial queue.
+            channel.onmessage = track(e => receiveMessage(e.data, Date.now()));
 
             channel.onclose = track(async () => {
               if (dataChannels[remotePeerId] !== channel) return;
@@ -2055,6 +2202,7 @@ module.exports = async (inputData = null) => {
 
         // terminate service when wsIsRunning is false
         const stopServices = async () => {
+          stopCaptureTriggers();
           if (server_mode === 'P2S') {
             await stopServicesP2S();
           } else if (server_mode === 'P2P') {
@@ -2093,6 +2241,7 @@ module.exports = async (inputData = null) => {
             }
 
             await processPendingShares();
+            await deliverPendingCapture();
 
             // The shared checker gates requests to once a day and deduplicates
             // concurrent screen/service checks. Never delay clipboard polling.
@@ -2153,10 +2302,18 @@ module.exports = async (inputData = null) => {
                   throw new Error('Files are no longer available. Share them again to retry.');
                 }
                 await reportDownload(`Saving 0 of ${total} ${total === 1 ? 'file' : 'files'}…`, true);
-                for (const [name, content] of entries) {
-                  await NativeBridgeModule.saveBase64Files(
+                // Every name is made safe and unique before the first file
+                // is written, so a bad name cannot stop a batch half-way.
+                // The folder is listed once for the whole batch.
+                const names = planReceivedFileNames(
+                  entries.map(([name]) => name),
+                  await NativeBridgeModule.listDirectoryFileNames(dirPath),
+                );
+                for (const [index, [, content]] of entries.entries()) {
+                  await NativeBridgeModule.saveReceivedFile(
                     dirPath,
-                    JSON.stringify({[name]: typeof content === 'string' ? content : binary.toBase64(content)}),
+                    names[index],
+                    typeof content === 'string' ? content : binary.toBase64(content),
                   );
                   saved += 1;
                   await reportDownload(`Saving ${saved} of ${total} ${total === 1 ? 'file' : 'files'}…`, true);
@@ -2181,6 +2338,7 @@ module.exports = async (inputData = null) => {
         return await pollFlagsLoop();
       } catch (error) {
         try {
+          stopCaptureTriggers();
           await cleanupTransport();
         } finally {
           cleanupClipboardListeners();
@@ -2227,6 +2385,7 @@ module.exports = async (inputData = null) => {
     // Display a notification to start the foreground service
     await notifee.displayNotification({
       title: 'ClipCascade',
+      body: 'Sync running — use action to share clipboard',
       android: {
         channelId,
         asForegroundService: true,
@@ -2236,6 +2395,15 @@ module.exports = async (inputData = null) => {
           id: 'default',
           launchActivity: 'default',
         },
+        actions: [
+          {
+            title: 'Share clipboard now',
+            pressAction: {
+              id: CAPTURE_ACTION_ID,
+              launchActivity: 'default',
+            },
+          },
+        ],
       },
     });
 

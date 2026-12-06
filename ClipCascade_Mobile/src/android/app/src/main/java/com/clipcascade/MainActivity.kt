@@ -84,6 +84,11 @@ class MainActivity : ReactActivity() {
         }
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        WindowFocus.changed(hasFocus)
+    }
+
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -95,6 +100,12 @@ class MainActivity : ReactActivity() {
         // even after the activity's own intent has been consumed.
         if (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) {
             clearShareIntent(intent)
+            // A tile tap asks for one capture. Reopening the task it started
+            // from Recents hands the same intent back, and acting on it again
+            // would read and send the clipboard without the user asking.
+            if (ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action) {
+                intent.action = Intent.ACTION_MAIN
+            }
         }
         ClipboardContent.fromIntent(intent, contentResolver)?.let { content ->
             // A delayed clipboard reread must not supersede this explicit
@@ -119,6 +130,20 @@ class MainActivity : ReactActivity() {
             }
         }
 
+        // Internal actions below. This activity is exported (LAUNCHER + share
+        // target), and an exported activity accepts any explicit intent no
+        // matter what its intent-filters say, so require proof the intent came
+        // from us. Without this, any installed app could start MainActivity
+        // with ACTION_CAPTURE_CLIPBOARD and have ClipCascade read the clipboard
+        // and transmit it on demand.
+        val isInternalAction =
+            "com.clipcascade.NOTIFICATION_ACTION" == intent.action ||
+                ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action
+        if (isInternalAction && !InternalIntents.isInternal(applicationContext, intent)) {
+            Log.w(TAG, "Ignoring internal action from an external caller: ${intent.action}")
+            return
+        }
+
         // custom notification action
         if ("com.clipcascade.NOTIFICATION_ACTION" == intent.action) {
             val action = intent.getStringExtra("action")
@@ -130,6 +155,23 @@ class MainActivity : ReactActivity() {
                     Log.e(TAG, "Error connecting/initializing values to AsyncStorageBridge", e)
                 }
             }
+        }
+
+        // Quick Settings tile / explicit capture intent
+        if (ClipboardTileService.ACTION_CAPTURE_CLIPBOARD == intent.action) {
+            // Buffer first: on a cold start there is no React context to
+            // receive the event, and the sync service may not be connected.
+            // JavaScript collects the request when it can send.
+            PendingCapture.request()
+            try {
+                reactInstanceManager.currentReactContext
+                    ?.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+                    ?.emit("CAPTURE_CLIPBOARD_NOW", null)
+            } catch (e: Exception) {
+                Log.d(TAG, "Clipboard capture buffered until JavaScript initializes", e)
+            }
+            // Consumed, like a share: this intent must not ask a second time.
+            intent.action = Intent.ACTION_MAIN
         }
     }
 

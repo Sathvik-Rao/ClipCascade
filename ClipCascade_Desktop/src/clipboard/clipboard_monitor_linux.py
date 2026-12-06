@@ -92,7 +92,7 @@ def _monitor_x_wl_clipboard(
         mime_list = mime_list.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         mime_list = [m.strip() for m in mime_list if len(m.strip()) > 0]
         type_ = convert_mime_to_generic_type(mime_list, enable_image_monitoring, enable_file_monitoring)
-        image_mime = "image/png" if "image/png" in mime_list else next((m for m in mime_list if m.startswith("image/")), None)
+        image_mime = select_image_mime(mime_list)
         text_mime = next((m for m in TEXT_MIMES if m in mime_list), None)
 
         # Text
@@ -239,7 +239,7 @@ def _monitor_wl_watch(enable_image_monitoring=False, enable_file_monitoring=Fals
             mime_list = mime_list.replace("\r\n", "\n").replace("\r", "\n").split("\n")
             mime_list = [m.strip() for m in mime_list if len(m.strip()) > 0]
             type_ = convert_mime_to_generic_type(mime_list, enable_image_monitoring, enable_file_monitoring)
-            image_mime = "image/png" if "image/png" in mime_list else next((m for m in mime_list if m.startswith("image/")), None)
+            image_mime = select_image_mime(mime_list)
             text_mime = next((m for m in TEXT_MIMES if m in mime_list), None)
 
             # Text
@@ -334,6 +334,15 @@ TEXT_MIMES = (
     "TEXT", "COMPOUND_TEXT",
 )
 
+# Image types that are forwarded to peers, in order of preference. Other
+# image/* targets (SVG, EPS and the like) are never sent: receivers decode only
+# these formats, and decoders for some of the others run external programs.
+IMAGE_MIMES = ("image/png", "image/jpeg", "image/gif", "image/bmp", "image/tiff", "image/webp")
+
+
+def select_image_mime(mime_list):
+    return next((mime for mime in IMAGE_MIMES if mime in mime_list), None)
+
 
 def _decode_clipboard_text(content, mime):
     # X11 STRING uses Latin-1. Prefer UTF-8 targets above when available.
@@ -349,7 +358,7 @@ def convert_mime_to_generic_type(mime_list, enable_image_monitoring=True, enable
     if enable_file_monitoring and "text/uri-list" in mime_list:
         return "files"
 
-    if enable_image_monitoring and any(mime.startswith("image/") for mime in mime_list):
+    if enable_image_monitoring and select_image_mime(mime_list) is not None:
         return "image"
 
     if any(t_mime in mime_list for t_mime in TEXT_MIMES):

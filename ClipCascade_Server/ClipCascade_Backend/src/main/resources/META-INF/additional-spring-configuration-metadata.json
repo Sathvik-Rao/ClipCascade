@@ -14,5 +14,23 @@
     "type": "java.lang.Boolean",
     "defaultValue": false,
     "description": "Enables persistent HTTP session storage in the database"
+  },
+  {
+    "name": "app.session.anonymous-timeout",
+    "type": "java.time.Duration",
+    "defaultValue": "30m",
+    "description": "Idle timeout of an HTTP session that has not logged in"
+  },
+  {
+    "name": "app.session.cleanup-cron",
+    "type": "java.lang.String",
+    "defaultValue": "0 * * * * *",
+    "description": "Schedule on which expired persistent sessions are deleted"
+  },
+  {
+    "name": "app.websocket.session-check-interval-ms",
+    "type": "java.lang.Long",
+    "defaultValue": 20000,
+    "description": "How often open WebSockets are checked against their login session"
   }
 ]}

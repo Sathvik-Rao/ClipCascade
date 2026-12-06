@@ -1,10 +1,14 @@
 import {fromBase64, toBase64, bytes} from './BinaryProtocol';
+import {validateWebSocketUrl} from './networkPolicy';
 let nextSocketId = 0;
 
 // STOMP still sees one continuous byte stream. Native code splits its frames
 // into small binary WebSocket messages and waits for the OkHttp queue to drain.
 export class StompSocket {
   constructor(url, bridge, events) {
+    // Native code opens whatever it is given, so the cleartext policy is
+    // applied here, at the only place a STOMP socket is created.
+    url = validateWebSocketUrl(url);
     this.url = url;
     this.readyState = 0;
     this.binaryType = 'arraybuffer';
