@@ -7,7 +7,6 @@ import com.facebook.react.bridge.Promise
 import com.facebook.react.bridge.ReactApplicationContext
 import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.modules.core.DeviceEventManagerModule
-import com.facebook.react.modules.network.ForwardingCookieHandler
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -20,10 +19,12 @@ import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
 import org.json.JSONObject
 
-/** A STOMP byte stream with bounded OkHttp buffering, not a new clipboard protocol. */
+/**
+ * A STOMP byte stream with bounded OkHttp buffering, not a new clipboard protocol.
+ * P2P signaling uses the same sockets with whole text messages.
+ */
 internal class NativeStompSocket(private val context: ReactApplicationContext) {
     private val sockets = ConcurrentHashMap<Int, Connection>()
-    private val cookies = ForwardingCookieHandler(context)
 
     fun connect(id: Int, url: String, protocols: ReadableArray) {
         val connection = Connection(id)
@@ -31,12 +32,10 @@ internal class NativeStompSocket(private val context: ReactApplicationContext) {
         try {
             val builder = OkHttpClient.Builder().connectTimeout(10, TimeUnit.SECONDS)
                 .writeTimeout(30, TimeUnit.SECONDS).readTimeout(0, TimeUnit.MILLISECONDS)
+                .cookieJar(AppCookieJar)
             ServerTls.applyTo(builder)
             val request = Request.Builder().url(url)
             val address = request.build().url
-            cookies.get(address.toUri(), emptyMap()).forEach { (key, values) ->
-                if (key.equals("Cookie", true)) request.addHeader("Cookie", values.joinToString("; "))
-            }
             val origin = address.newBuilder().username("").password("").encodedPath("/")
                 .query(null).fragment(null).build().toString().removeSuffix("/")
             request.header("Origin", origin)
@@ -67,6 +66,10 @@ internal class NativeStompSocket(private val context: ReactApplicationContext) {
         } catch (error: java.util.concurrent.RejectedExecutionException) {
             promise.reject("STOMP_CLOSED", "STOMP connection is closed", error)
         }
+    }
+
+    fun sendText(id: Int, message: String) {
+        sockets[id]?.socket?.send(message)
     }
 
     fun close(id: Int, code: Int, reason: String, force: Boolean) {

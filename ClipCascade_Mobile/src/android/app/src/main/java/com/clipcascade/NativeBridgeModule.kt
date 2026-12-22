@@ -7,7 +7,6 @@ import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.Promise
 import androidx.work.WorkManager
-import android.webkit.CookieManager
 import com.facebook.react.bridge.UiThreadUtil
 import android.net.Uri
 import android.os.TransactionTooLargeException
@@ -114,6 +113,11 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
     fun sendStompBinaryChunk(id: Double, chunk: String, last: Boolean, promise: Promise) {
         if (chunk.length > 43692) { promise.reject("STOMP_CHUNK_SIZE", "Bridge chunk too large"); return }
         stompSockets.send(id.toInt(), chunk, false, promise, true, last)
+    }
+
+    @ReactMethod
+    fun sendSocketText(id: Double, message: String) {
+        stompSockets.sendText(id.toInt(), message)
     }
 
     @ReactMethod
@@ -247,21 +251,11 @@ class NativeBridgeModule(reactContext: ReactApplicationContext) : ReactContextBa
 
     @ReactMethod
     fun clearCookies(promise: Promise) {
-        // The callback requires a Looper. Do not start login until removal finishes.
-        UiThreadUtil.runOnUiThread {
-            try {
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.removeAllCookies {
-                    try {
-                        cookieManager.flush()
-                        promise.resolve("Cookies cleared successfully!")
-                    } catch (e: Exception) {
-                        promise.reject("COOKIE_ERROR", "Failed to clear cookies", e)
-                    }
-                }
-            } catch (e: Exception) {
-                promise.reject("COOKIE_ERROR", "Failed to clear cookies", e)
-            }
+        try {
+            AppCookieJar.clear()
+            promise.resolve("Cookies cleared successfully!")
+        } catch (e: Exception) {
+            promise.reject("COOKIE_ERROR", "Failed to clear cookies", e)
         }
     }
     

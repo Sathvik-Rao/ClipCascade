@@ -4,7 +4,7 @@ let nextSocketId = 0;
 // STOMP still sees one continuous byte stream. Native code splits its frames
 // into small binary WebSocket messages and waits for the OkHttp queue to drain.
 export class StompSocket {
-  constructor(url, bridge, events) {
+  constructor(url, bridge, events, protocols = ['v12.stomp', 'v11.stomp', 'v10.stomp']) {
     this.url = url;
     this.readyState = 0;
     this.binaryType = 'arraybuffer';
@@ -30,7 +30,7 @@ export class StompSocket {
         this.onclose?.({code: event.code, reason: event.data, target: this});
       }
     });
-    bridge.connectStompSocket(this._id, url, ['v12.stomp', 'v11.stomp', 'v10.stomp']);
+    bridge.connectStompSocket(this._id, url, protocols);
   }
 
   send(frame) {
@@ -60,6 +60,12 @@ export class StompSocket {
       this._pending.delete(pending);
       this.onerror?.({message: error.message || String(error), target: this});
     });
+  }
+
+  // One whole text message, for P2P signaling. STOMP frames must use send().
+  sendText(message) {
+    if (this.readyState !== 1) throw new Error('WebSocket connection is not open');
+    this._bridge.sendSocketText(this._id, message);
   }
 
   async flush() {

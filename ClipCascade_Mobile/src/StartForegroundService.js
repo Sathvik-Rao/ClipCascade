@@ -1098,7 +1098,9 @@ module.exports = async (inputData = null) => {
           const initializeWebSocketSignalingClient = track(async () => {
             if (!signalingStopped && wsSignalingClient == null) {
               if (!(await prepareReconnect()) || !run.isCurrent() || signalingStopped) return;
-              const socket = new WebSocket(websocket_url);
+              // React Native's own WebSocket loads WebView for its cookies, and Android
+              // kills the app on every WebView update once that has happened.
+              const socket = new StompSocket(websocket_url, NativeBridgeModule, DeviceEventEmitter, []);
               wsSignalingClient = socket;
               const current = () =>
                 run.isCurrent() && !signalingStopped && wsSignalingClient === socket;
@@ -1422,7 +1424,7 @@ module.exports = async (inputData = null) => {
                 wsSignalingClient &&
                 wsSignalingClient.readyState === WebSocket.OPEN
               ) {
-                wsSignalingClient.send(JSON.stringify(obj));
+                wsSignalingClient.sendText(JSON.stringify(obj));
                 await setDataInAsyncStorage('wsStatusMessage', '✅ Connected');
               }
             } catch (e) {
