@@ -13,6 +13,9 @@ object ClipboardObservations {
     private var revision = 0L
     private var shareAcceptedAt = 0L
     private val ownWrites = LinkedHashSet<String>()
+    /** When ClipCascade last wrote received content to the clipboard. */
+    @Volatile var lastOwnWriteTime = 0L
+        private set
 
     data class Update(val content: ClipboardContent, val revision: String, val isEcho: Boolean) {
         fun toMap(): WritableMap = content.toMap().apply {
@@ -23,6 +26,7 @@ object ClipboardObservations {
 
     @Synchronized
     fun expectOwnWrite(id: String) {
+        lastOwnWriteTime = System.currentTimeMillis()
         ownWrites.add(id)
         if (ownWrites.size > 128) ownWrites.remove(ownWrites.first())
     }

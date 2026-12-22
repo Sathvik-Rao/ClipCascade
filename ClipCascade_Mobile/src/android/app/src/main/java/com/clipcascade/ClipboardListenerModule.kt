@@ -94,7 +94,10 @@ class ClipboardListenerModule(reactContext: ReactApplicationContext) : ReactCont
                             if (session.stopped) break
                             if (line!!.contains(BuildConfig.APPLICATION_ID)) {
                                 val currentTime = System.currentTimeMillis()
-                                if (currentTime - lastActivityStartTime > activityDebounceTime) {
+                                // Our own writes are logged here as well. Reading them back would
+                                // only pause the app in front, and with it any audio or video.
+                                val lastHandled = maxOf(lastActivityStartTime, ClipboardObservations.lastOwnWriteTime)
+                                if (currentTime - lastHandled > activityDebounceTime) {
                                     lastActivityStartTime = currentTime
                                     // launch the floating activity
                                     reactApplicationContext.startActivity(
